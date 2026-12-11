@@ -32,6 +32,7 @@ import {
   MASTER_CREATOR_ADMIN_FIREBASE_UID,
   MASTER_CREATOR_ADMIN_HANDLE,
   MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+  createMastiBaseNotification,
   deleteMastiBaseNotifications,
   getCachedMastiBaseAliases,
   getLocalDismissedNotificationIds,
@@ -111,6 +112,17 @@ const PLACEHOLDER_NOTIF_KEYS = new Set([
 ]);
 
 const SYSTEM_MESSAGE_TYPES = new Set([
+  'system',
+  'welcome',
+  'admin_welcome',
+  'verification',
+  'verify',
+  'verified',
+  'monetization',
+  'monetize',
+  'challenge_active',
+  'challenge_eligible',
+  'challenge_credited',
   'payout',
   'payout_approved',
   'payout_rejected',
@@ -395,6 +407,7 @@ export const dedupeNotificationsSemantic = <T extends Record<string, any>>(
   }> = [];
   const passthrough: T[] = [];
   const passthroughIds = new Set<string>();
+  const passthroughContentKeys = new Set<string>();
 
   for (const item of sorted) {
     if (!item || typeof item !== 'object') continue;
@@ -407,7 +420,12 @@ export const dedupeNotificationsSemantic = <T extends Record<string, any>>(
       semanticType === 'direct_chat_message'
     ) {
       if (itemId && passthroughIds.has(itemId)) continue;
+      const ttl = String(item.title || '').trim().toLowerCase();
+      const msg = String(item.message || '').trim().toLowerCase();
+      const contentKey = (ttl || msg) ? `${semanticType}::${ttl}::${msg}` : '';
+      if (contentKey && passthroughContentKeys.has(contentKey)) continue;
       if (itemId) passthroughIds.add(itemId);
+      if (contentKey) passthroughContentKeys.add(contentKey);
       const passMeta = resolveNotificationActorMeta(item);
       if (passMeta.isAdminActor) {
         const unifiedAdminAvatar = resolveMasterAdminAvatar(
@@ -649,21 +667,28 @@ export const createIsolatedNotification = async (params: {
     comment = '',
   } = params;
 
-  const cleanRecipient = normalizeId(recipientId || recipientAliases[0]);
-  const allRecipientAliases = Array.from(
-    new Set([recipientId, videoOwnerId, ...recipientAliases].map(normalizeId).filter(Boolean))
+  const expandedRecipientAliases = Array.from(
+    new Set(
+      [recipientId, videoOwnerId, ...recipientAliases, ...getCachedMastiBaseAliases([recipientId, videoOwnerId, ...recipientAliases])]
+        .map(normalizeId)
+        .filter((k) => Boolean(k) && k !== 'all' && !PLACEHOLDER_NOTIF_KEYS.has(k)),
+    ),
   );
+  const cleanRecipient = normalizeId(recipientId || expandedRecipientAliases[0]);
+  const allRecipientAliases = expandedRecipientAliases;
 
   const cleanSender = normalizeId(senderId || senderAliases[0]);
   const allSenderAliases = Array.from(
     new Set([senderId, ...senderAliases].map(normalizeId).filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)))
   );
+  const normNotifType = String(type).toLowerCase();
+  const isSocialType = SOCIAL_SEMANTIC_TYPES.has(normNotifType) || !SYSTEM_MESSAGE_TYPES.has(normNotifType);
 
-  // 1. Validate recipient/sender and NEVER allow self or fake/anonymous notifications
+  // 1. Validate recipient/sender and NEVER allow self or fake/anonymous social notifications
   if (allRecipientAliases.length === 0 || allSenderAliases.length === 0) {
     return null;
   }
-  if (isActorSelf(allSenderAliases, allRecipientAliases)) {
+  if (isSocialType && isActorSelf(allSenderAliases, allRecipientAliases)) {
     return null;
   }
 
@@ -679,31 +704,37 @@ export const createIsolatedNotification = async (params: {
     videoId: videoId ? String(videoId) : '',
     comment,
   };
-  const normNotifType = String(type).toLowerCase();
   const isDuplicateEligible =
     normNotifType !== 'follow' &&
     (normNotifType !== 'comment' || Boolean(normalizeNotificationCommentText({ comment })));
-  if (isDuplicateEligible) {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        for (const alias of allRecipientAliases) {
-          const raw = localStorage.getItem(`@masti_notifs_${alias}`);
-          if (!raw) continue;
-          const cached = JSON.parse(raw);
-          if (
-            Array.isArray(cached) &&
-            cached.some((item: any) =>
-              notificationsMatchSemantically(item, candidateNotification, { matchRecipient: true }),
-            )
-          ) {
-            return null;
+    if (
+      isNotificationDismissed(candidateNotification) ||
+      (isDuplicateEligible &&
+        (() => {
+          try {
+            if (typeof localStorage !== 'undefined') {
+              for (const alias of allRecipientAliases) {
+                const raw = localStorage.getItem(`@masti_notifs_${alias}`);
+                if (!raw) continue;
+                const cached = JSON.parse(raw);
+                if (
+                  Array.isArray(cached) &&
+                  cached.some((item: any) =>
+                    notificationsMatchSemantically(item, candidateNotification, { matchRecipient: true }),
+                  )
+                ) {
+                  return true;
+                }
+              }
+            }
+          } catch (err) {
+            console.warn('[Notification] Duplicate check error, proceeding safely:', err);
           }
-        }
-      }
-    } catch (err) {
-      console.warn('[Notification] Duplicate check error, proceeding safely:', err);
+          return false;
+        })())
+    ) {
+      return null;
     }
-  }
 
   // 3. Compose notification
   const notificationId = `notif_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -715,6 +746,7 @@ export const createIsolatedNotification = async (params: {
     type === 'comment' ? `${displaySender} commented: "${comment.slice(0, 30)}"` :
     type === 'save' ? `${displaySender} saved your video` :
     type === 'share' ? `${displaySender} shared your video` :
+    (type === 'welcome' || type === 'admin_welcome') ? 'Welcome to Masti Video! 🎉' :
     (type === 'verification' || type === 'verify') ? 'Account Verified (Blue Tick)' :
     (type === 'monetization' || type === 'monetize') ? 'Monetization Enabled (Earning Active)' :
     `${displaySender} sent you a notification`;
@@ -725,6 +757,7 @@ export const createIsolatedNotification = async (params: {
     type === 'comment' ? (comment || 'commented on your video') :
     type === 'save' ? 'saved your video' :
     type === 'share' ? 'shared your video' :
+    (type === 'welcome' || type === 'admin_welcome') ? `Welcome to Masti Video! Aapka account ${MASTER_CREATOR_ADMIN_DISPLAY_NAME} par successfully ban gaya hai. Reels dekhein, videos upload karein aur apna creator safar shuru karein! 🎬✨` :
     (type === 'verification' || type === 'verify') ? 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉' :
     (type === 'monetization' || type === 'monetize') ? 'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards se paise kama sakte hain! 💰🎉' :
     'new activity';
@@ -755,20 +788,35 @@ export const createIsolatedNotification = async (params: {
     comment,
   };
 
-  // 4. Store in recipient-specific localStorage for instant offline access
+  // 4. Persist to MastiBase (syncs system/welcome/monetization/verification/payout notices to server & writes recipient-scoped local cache)
   try {
-    allRecipientAliases.forEach(alias => {
-      const userKey = `@masti_notifs_${alias}`;
-      const raw = localStorage.getItem(userKey);
-      const userList = raw ? JSON.parse(raw) : [];
-      if (!userList.some((n: any) => n.id === notification.id || n.notificationId === notification.notificationId)) {
-        userList.unshift(notification);
-        localStorage.setItem(userKey, JSON.stringify(userList.slice(0, 100)));
-      }
+    const mbResult = await createMastiBaseNotification({
+      ...notification,
+      recipientAliases: allRecipientAliases,
     });
-  } catch {}
+    if (mbResult?.notification?.id) {
+      notification = {
+        ...notification,
+        id: String(mbResult.notification.id),
+        notificationId: String(mbResult.notification.notificationId || mbResult.notification.id),
+      };
+    }
+  } catch (err) {
+    console.warn('[Notification] MastiBase sync fallback:', err);
+    try {
+      allRecipientAliases.forEach(alias => {
+        const userKey = `@masti_notifs_${alias}`;
+        const raw = localStorage.getItem(userKey);
+        const userList = raw ? JSON.parse(raw) : [];
+        if (!userList.some((n: any) => n.id === notification.id || n.notificationId === notification.notificationId)) {
+          userList.unshift(notification);
+          localStorage.setItem(userKey, JSON.stringify(userList.slice(0, 100)));
+        }
+      });
+    } catch {}
+  }
 
-  // 7. Broadcast event within current window/tabs for live real-time response
+  // 5. Broadcast event within current window/tabs for live real-time response
   try {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
@@ -778,6 +826,33 @@ export const createIsolatedNotification = async (params: {
   } catch {}
 
   return notification;
+};
+
+/**
+ * Synchronously reads cached notifications for the active account aliases
+ * from localStorage so Inbox & unread badges render on frame 1 without loading.
+ */
+export const doesNotificationTargetAliases = (
+  item: any,
+  normTargetSet: Set<string>,
+): boolean => {
+  if (!item || typeof item !== 'object' || normTargetSet.size === 0) return false;
+  const rawType = String(item.type || item.notificationType || '').trim().toLowerCase();
+  if (rawType === 'chat' || rawType === 'direct_chat_message') return false;
+  if (!isValidRealNotificationActor(item)) return false;
+
+  const recTokens = extractNotificationRecipientTokens(item);
+  // Fail-closed: items without explicit target recipient metadata must NOT bleed into any user's inbox
+  if (recTokens.length === 0) return false;
+  if (!recTokens.some((r) => normTargetSet.has(r))) return false;
+
+  // Suppress self-actions ONLY for social types (system/welcome/verification/monetization notices from admin are allowed)
+  const semanticType = getSemanticNotificationType(item);
+  if (SOCIAL_SEMANTIC_TYPES.has(semanticType)) {
+    const actorMeta = resolveNotificationActorMeta(item);
+    if (actorMeta.senderAliases.some((s) => normTargetSet.has(s))) return false;
+  }
+  return true;
 };
 
 /**
@@ -812,10 +887,12 @@ export const getCachedUserNotificationsSync = (
 
   for (const alias of normSet) {
     try {
-      const raw = localStorage.getItem(`@masti_notifs_${alias}`);
+      const key = `@masti_notifs_${alias}`;
+      const raw = localStorage.getItem(key);
       if (!raw) continue;
       const parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) continue;
+      const validForAlias: any[] = [];
       parsed.forEach((item: any) => {
         if (!item || typeof item !== 'object') return;
         const rawType = String(item.type || item.notificationType || '').trim().toLowerCase();
@@ -830,15 +907,11 @@ export const getCachedUserNotificationsSync = (
         ) {
           return;
         }
-        if (!isValidRealNotificationActor(item)) return;
-
-        const recTokens = extractNotificationRecipientTokens(item);
-        if (recTokens.length > 0 && !recTokens.some((r) => normSet.has(r))) return;
+        if (!doesNotificationTargetAliases(item, normSet)) return;
+        validForAlias.push(item);
 
         const actorMeta = resolveNotificationActorMeta(item);
         const senderKeys = actorMeta.senderAliases;
-        if (senderKeys.some((s) => normSet.has(s))) return;
-
         const normalizedType = (rawType === 'bookmark' ? 'save' : (rawType || 'activity')) as AppNotification['type'];
         const existing = byId.get(notifId);
         const mergedRead = Boolean(
@@ -895,6 +968,9 @@ export const getCachedUserNotificationsSync = (
           read: mergedRead,
         });
       });
+      if (validForAlias.length !== parsed.length) {
+        localStorage.setItem(key, JSON.stringify(validForAlias));
+      }
     } catch {}
   }
 
@@ -928,25 +1004,32 @@ export const saveUserNotificationsCacheSync = (
   if (typeof localStorage === 'undefined' || !Array.isArray(currentUserAliases) || !Array.isArray(notifications)) {
     return;
   }
+  const cachedExpanded = getCachedMastiBaseAliases(currentUserAliases);
+  const normAliasSet = new Set<string>();
+  [...currentUserAliases, ...cachedExpanded].forEach((raw) => {
+    const k = normalizeId(raw);
+    if (!k || PLACEHOLDER_NOTIF_KEYS.has(k)) return;
+    normAliasSet.add(k);
+    if (k.includes('@')) {
+      const local = k.split('@')[0]?.trim();
+      if (local && !PLACEHOLDER_NOTIF_KEYS.has(local)) normAliasSet.add(local);
+    }
+  });
+  const normAliases = Array.from(normAliasSet);
+  if (normAliases.length === 0) return;
+
   const dismissedIds = getLocalDismissedNotificationIds();
   const dismissedSigs = getLocalDismissedNotificationSignatures();
   const safeList = dedupeNotificationsSemantic(
     notifications.filter(
-      (n) => n && isValidRealNotificationActor(n) && !isNotificationDismissed(n, dismissedIds, dismissedSigs),
+      (n) =>
+        n &&
+        !isNotificationDismissed(n, dismissedIds, dismissedSigs) &&
+        doesNotificationTargetAliases(n, normAliasSet),
     ),
   )
     .slice(0, 250)
     .map(compactNotificationForStorage);
-
-  const cachedExpanded = getCachedMastiBaseAliases(currentUserAliases);
-  const normAliases = Array.from(
-    new Set(
-      [...currentUserAliases, ...cachedExpanded]
-        .map(normalizeId)
-        .filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)),
-    ),
-  );
-  if (normAliases.length === 0) return;
 
   const caps = [250, 120, 50];
   for (const alias of normAliases) {
@@ -996,7 +1079,7 @@ export const fetchUserNotifications = async (
 
   const upsertIfForMe = (rawItem: any, fallbackId?: string) => {
     if (!rawItem || typeof rawItem !== 'object') return;
-    const rawType = String(rawItem.type || '').trim().toLowerCase();
+    const rawType = String(rawItem.type || rawItem.notificationType || '').trim().toLowerCase();
     if (rawType === 'chat' || rawType === 'direct_chat_message') return;
     const normalizedType = (rawType === 'bookmark' ? 'save' : (rawType || 'activity')) as AppNotification['type'];
 
@@ -1011,21 +1094,10 @@ export const fetchUserNotifications = async (
       return;
     }
 
-    const recipientKeys = [
-      rawItem.recipientId,
-      rawItem.videoOwnerId,
-      ...(Array.isArray(rawItem.recipientAliases) ? rawItem.recipientAliases : []),
-    ]
-      .map(normalizeId)
-      .filter((k) => Boolean(k) && k !== 'all');
-    const isForMe = recipientKeys.some(r => normUserSet.has(r));
-    if (!isForMe) return;
-
-    if (!isValidRealNotificationActor(rawItem)) return;
+    if (!doesNotificationTargetAliases(rawItem, normUserSet)) return;
 
     const actorMeta = resolveNotificationActorMeta(rawItem);
     const senderKeys = actorMeta.senderAliases;
-    if (senderKeys.some(s => normUserSet.has(s))) return;
 
     const existing = byId.get(notifId);
     const mergedRead = Boolean(
@@ -1089,20 +1161,14 @@ export const fetchUserNotifications = async (
     } catch {}
   };
 
-  // Seed immediately from synchronous localStorage cache before any network wait
+  // Seed immediately from synchronous localStorage cache before any network wait (fail-closed recipient check)
   try {
     for (const alias of normUserAliases) {
       const raw = localStorage.getItem(`@masti_notifs_${alias}`);
       if (!raw) continue;
       const cached = JSON.parse(raw);
       if (Array.isArray(cached)) {
-        cached.forEach((item: any) => {
-          const enriched =
-            item && !item.recipientId && !(Array.isArray(item.recipientAliases) && item.recipientAliases.length > 0)
-              ? { ...item, recipientId: alias, recipientAliases: [alias] }
-              : item;
-          upsertIfForMe(enriched);
-        });
+        cached.forEach((item: any) => upsertIfForMe(item));
       }
     }
     emitPartial();
@@ -1147,7 +1213,7 @@ export const fetchUserNotifications = async (
 
   await Promise.allSettled([mastiBasePromise]);
 
-  // 4. Re-merge recipient-specific offline cache for any newly discovered aliases
+  // 4. Re-merge recipient-specific offline cache for any newly discovered aliases (strict recipient check)
   try {
     for (const alias of normUserAliases) {
       const userKey = `@masti_notifs_${alias}`;
@@ -1155,12 +1221,7 @@ export const fetchUserNotifications = async (
       if (raw) {
         const cached = JSON.parse(raw);
         if (Array.isArray(cached)) {
-          cached.forEach((item: any) => {
-            const enriched = (item && !item.recipientId && !(Array.isArray(item.recipientAliases) && item.recipientAliases.length > 0))
-              ? { ...item, recipientId: alias, recipientAliases: [alias] }
-              : item;
-            upsertIfForMe(enriched);
-          });
+          cached.forEach((item: any) => upsertIfForMe(item));
         }
       }
     }
@@ -1688,5 +1749,101 @@ export const deliverChallengeNotice = async (params: {
   }
 };
 
+export const WELCOME_NOTIF_SENT_PREFIX = '@masti_welcome_notif_sent_';
 
+export const hasReceivedFirstTimeWelcomeNotice = (identities: Array<string | null | undefined>): boolean => {
+  if (typeof localStorage === 'undefined') return false;
+  const normKeys = Array.from(
+    new Set(
+      identities
+        .map(normalizeId)
+        .filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)),
+    ),
+  );
+  for (const key of normKeys) {
+    try {
+      if (localStorage.getItem(`${WELCOME_NOTIF_SENT_PREFIX}${key}`)) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+};
 
+export const markFirstTimeWelcomeNoticeSent = (identities: Array<string | null | undefined>): void => {
+  if (typeof localStorage === 'undefined') return;
+  const normKeys = Array.from(
+    new Set(
+      identities
+        .map(normalizeId)
+        .filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)),
+    ),
+  );
+  const ts = new Date().toISOString();
+  for (const key of normKeys) {
+    try {
+      localStorage.setItem(`${WELCOME_NOTIF_SENT_PREFIX}${key}`, ts);
+    } catch {}
+  }
+};
+
+/**
+ * Delivers an official Welcome to Masti Video notification from Admin (Masti Video Official)
+ * once when a user creates a new account for the first time.
+ */
+export const deliverFirstTimeWelcomeNotice = async (params: {
+  recipientId: string;
+  recipientAliases: string[];
+  recipientName?: string;
+}): Promise<AppNotification | null> => {
+  const { recipientId, recipientAliases } = params;
+  const rawRecipientList = Array.from(
+    new Set([recipientId, ...(Array.isArray(recipientAliases) ? recipientAliases : [])].map((v) => String(v ?? '').trim()).filter(Boolean)),
+  );
+  if (rawRecipientList.length === 0) return null;
+
+  if (isMasterCreatorAdminIdentity(...rawRecipientList)) {
+    return null;
+  }
+
+  const persistentMarkerKeys = rawRecipientList.filter((val) => {
+    const clean = normalizeId(val);
+    if (!clean || PLACEHOLDER_NOTIF_KEYS.has(clean)) return false;
+    return val.includes('@') || clean.startsWith('usr_') || clean.length >= 16 || val === recipientId;
+  });
+
+  if (hasReceivedFirstTimeWelcomeNotice(persistentMarkerKeys)) {
+    markFirstTimeWelcomeNoticeSent(persistentMarkerKeys);
+    return null;
+  }
+
+  const adminId = MASTER_CREATOR_ADMIN_MASTIBASE_ID;
+  const adminHandle = MASTER_CREATOR_ADMIN_HANDLE.replace(/^@+/, '');
+  const adminEmail = MASTER_CREATOR_ADMIN_EMAIL;
+  const adminDisplayName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+  const adminAvatar = resolveMasterAdminAvatar();
+
+  const title = 'Welcome to Masti Video! 🎉';
+  const messageText =
+    `Welcome to Masti Video! Aapka account ${adminDisplayName} par successfully ban gaya hai. Reels dekhein, apna talent share karein aur naye creators se judein! 🎬✨`;
+
+  markFirstTimeWelcomeNoticeSent(persistentMarkerKeys);
+
+  try {
+    const created = await createIsolatedNotification({
+      recipientId: recipientId || rawRecipientList[0],
+      recipientAliases: rawRecipientList,
+      senderId: adminId,
+      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
+      senderName: adminDisplayName,
+      senderAvatar: adminAvatar,
+      type: 'welcome',
+      title,
+      message: messageText,
+    });
+    return created;
+  } catch (err) {
+    console.warn('[Notification] deliverFirstTimeWelcomeNotice failed:', err);
+    return null;
+  }
+};

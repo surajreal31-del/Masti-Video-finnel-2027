@@ -76,6 +76,9 @@ import {
   editMastiBaseComment,
   deleteMastiBaseComment,
   pinMastiBaseComment,
+  likeMastiBaseComment,
+  saveLocalCommentLikeState,
+  migrateLocalCommentLikeId,
   filterOutDeletedCommentsForVideo,
   sortCommentsWithPinnedFirst,
   isLocalCommentsAuthoritative,
@@ -101,6 +104,7 @@ import {
   completeMastiBaseViewSession,
   recordMastiBaseWatchTelemetry,
   setMastiBaseActiveUser,
+  getMastiBaseAuthHeaders,
   patchCachedMastiBaseFeedSocial,
   getUserSocialCache,
   saveUserSocialCache,
@@ -168,6 +172,10 @@ import {
   deliverVerificationAwardNotice,
   deliverMonetizationAwardNotice,
   deliverPayoutStatusNotice,
+  deliverFirstTimeWelcomeNotice,
+  doesNotificationTargetAliases,
+  hasReceivedFirstTimeWelcomeNotice,
+  markFirstTimeWelcomeNoticeSent,
   dismissUserNotifications,
   extractNotificationActorTokens,
   extractNotificationRecipientTokens,
@@ -250,7 +258,12 @@ import {
 import { createCall, getIncomingCalls, updateCall } from '../lib/callApi';
 import WebRTCCallView from '../components/WebRTCCallView';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { loadOrCreateUserProfile } from '../lib/auth';
+import {
+  clearFreshSignupUid,
+  isFirstFirebaseSignIn,
+  isFreshSignupUid,
+  loadOrCreateUserProfile,
+} from '../lib/auth';
 import { KeyboardAvoidingView as ControllerKeyboardAvoidingView } from 'react-native-keyboard-controller';
 
 const mastiBaseCount = (value) => {
@@ -413,7 +426,7 @@ const PROFILE_CORE_TEXT_FIELDS = [
   'website',
   'whatsapp',
 ];
-const PROFILE_CORE_BOOLEAN_FIELDS = ['isVerified', 'profileImageSyncPending'];
+const PROFILE_CORE_BOOLEAN_FIELDS = ['isVerified', 'profileImageSyncPending', 'welcomeNotifSent'];
 
 const profileCoreStorageKey = (accountId: string) =>
   `${PROFILE_CORE_STORAGE_PREFIX}${accountId}`;
@@ -692,6 +705,8 @@ const persistProfileImageDraft = async (
   }
 };
 
+const SOCIAL_ACTIVITY_TYPES_SET = new Set(['like', 'likes', 'liked', 'comment', 'comments', 'commented', 'share', 'shares', 'shared', 'save', 'saves', 'saved', 'bookmark', 'bookmarks', 'follow', 'follows', 'followed']);
+
 const getUnreadNotificationCounts = (
   notifications: any[],
   currentAccountIds: Array<string | null | undefined> = [],
@@ -718,17 +733,23 @@ const getUnreadNotificationCounts = (
       .replace(/[\s-]+/g, '_');
     if (type === 'chat' || type === 'direct_chat_message') return;
 
-    const senderIds = [
-      notification?.actorId,
-      notification?.senderId,
-      notification?.fromUserId,
-      notification?.fromUserName,
-      ...(Array.isArray(notification?.senderAliases) ? notification.senderAliases : []),
-    ]
-      .filter(Boolean)
-      .map(value => String(value).trim().replace(/^@+/, '').toLowerCase())
-      .filter(Boolean);
-    if (senderIds.some(senderId => currentIds.has(senderId))) return;
+    if (currentIds.size > 0 && !doesNotificationTargetAliases(notification, currentIds)) {
+      return;
+    }
+
+    if (SOCIAL_ACTIVITY_TYPES_SET.has(type)) {
+      const senderIds = [
+        notification?.actorId,
+        notification?.senderId,
+        notification?.fromUserId,
+        notification?.fromUserName,
+        ...(Array.isArray(notification?.senderAliases) ? notification.senderAliases : []),
+      ]
+        .filter(Boolean)
+        .map(value => String(value).trim().replace(/^@+/, '').toLowerCase())
+        .filter(Boolean);
+      if (senderIds.some(senderId => currentIds.has(senderId))) return;
+    }
 
     counts.total += 1;
     if (type.includes('like')) counts.likes += 1;
@@ -865,23 +886,23 @@ const readCachedInboxNotificationsSync = (
 ): any[] => {
   if (typeof localStorage === 'undefined') return [];
   const cleanUid = String(accountUid ?? '').trim();
+  if (!cleanUid || cleanUid === 'local_user') return [];
   const resolvedAliases = resolveAccountProfileAliasesSync(cleanUid, undefined, extraAliases);
   const normAccountSet = new Set(
     [cleanUid, ...resolvedAliases]
       .filter(Boolean)
       .flatMap((v) => {
         const norm = String(v).trim().replace(/^@+/, '').toLowerCase();
-        if (!norm) return [];
+        if (!norm || norm === 'local_user' || norm === 'user' || norm === 'newuser') return [];
         const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
         return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
       }),
   );
+  if (normAccountSet.size === 0) return [];
 
   const candidates: any[] = [];
   const storageKeys = new Set<string>();
-  if (cleanUid) {
-    storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${cleanUid}`);
-  }
+  storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${cleanUid}`);
   resolvedAliases.forEach((alias) => {
     const clean = String(alias).trim();
     if (clean.includes('@') || clean.startsWith('usr_') || clean.length >= 20) {
@@ -895,38 +916,33 @@ const readCachedInboxNotificationsSync = (
       const raw = localStorage.getItem(storageKey);
       if (!raw) return;
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        candidates.push(...parsed);
+      if (!Array.isArray(parsed)) return;
+      const validForAccount: any[] = [];
+      parsed.forEach((item) => {
+        if (!item || typeof item !== 'object') return;
+        if (isNotificationDismissed(item) || !doesNotificationTargetAliases(item, normAccountSet)) {
+          return;
+        }
+        validForAccount.push(item);
+        candidates.push(item);
+      });
+      if (validForAccount.length !== parsed.length) {
+        localStorage.setItem(storageKey, JSON.stringify(validForAccount));
       }
     } catch {}
   });
 
   if (resolvedAliases.length > 0) {
     try {
-      candidates.push(...getCachedUserNotificationsSync(resolvedAliases));
+      getCachedUserNotificationsSync(resolvedAliases).forEach((item) => {
+        if (doesNotificationTargetAliases(item, normAccountSet)) {
+          candidates.push(item);
+        }
+      });
     } catch {}
   }
 
-  const socialTypes = new Set(['like', 'comment', 'share', 'save', 'follow']);
-  const filtered = candidates.filter((item) => {
-    if (!item || typeof item !== 'object') return false;
-    const rawType = String(item.type || item.notificationType || '').trim().toLowerCase();
-    if (rawType === 'chat' || rawType === 'direct_chat_message') return false;
-    if (!isValidRealNotificationActor(item) || isNotificationDismissed(item)) return false;
-    if (normAccountSet.size > 0) {
-      const actorTokens = extractNotificationActorTokens(item);
-      if (socialTypes.has(rawType) && actorTokens.some((tok) => normAccountSet.has(tok))) {
-        return false;
-      }
-      const recTokens = extractNotificationRecipientTokens(item);
-      if (recTokens.length > 0 && !recTokens.some((tok) => normAccountSet.has(tok))) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  return mergeInboxNotifications(filtered, []).slice(0, MAX_PERSISTED_INBOX_NOTIFICATIONS);
+  return mergeInboxNotifications(candidates, []).slice(0, MAX_PERSISTED_INBOX_NOTIFICATIONS);
 };
 
 const writeCachedInboxNotificationsSync = (
@@ -935,13 +951,28 @@ const writeCachedInboxNotificationsSync = (
   aliases: Array<string | null | undefined> = [],
 ) => {
   const cleanUid = String(accountUid ?? '').trim();
-  if (!cleanUid || !Array.isArray(notifications)) return;
+  if (!cleanUid || cleanUid === 'local_user' || !Array.isArray(notifications)) return;
+  const resolvedAliases = resolveAccountProfileAliasesSync(cleanUid, undefined, aliases);
+  const normAccountSet = new Set(
+    [cleanUid, ...resolvedAliases]
+      .filter(Boolean)
+      .flatMap((v) => {
+        const norm = String(v).trim().replace(/^@+/, '').toLowerCase();
+        if (!norm || norm === 'local_user' || norm === 'user' || norm === 'newuser') return [];
+        const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
+        return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
+      }),
+  );
+  if (normAccountSet.size === 0) return;
+
   const trimDataUrl = (val: unknown) => {
     const s = String(val ?? '');
     return s.startsWith('data:') && s.length > 2048 ? '' : s;
   };
   const safeList = dedupeNotificationsSemantic(
-    notifications.filter((n) => n && isValidRealNotificationActor(n) && !isNotificationDismissed(n)),
+    notifications.filter(
+      (n) => n && !isNotificationDismissed(n) && doesNotificationTargetAliases(n, normAccountSet),
+    ),
   )
     .slice(0, MAX_PERSISTED_INBOX_NOTIFICATIONS)
     .map((n) => ({
@@ -955,7 +986,7 @@ const writeCachedInboxNotificationsSync = (
 
   const cleanAliases = Array.from(
     new Set(
-      [cleanUid, ...aliases]
+      [cleanUid, ...resolvedAliases]
         .map((v) => String(v ?? '').trim())
         .filter((v) => Boolean(v) && v !== 'local_user'),
     ),
@@ -4855,6 +4886,7 @@ export default function App() {
   }, []);
   const [syncedNotifs, setSyncedNotifs] = useState<any[]>(() => initialInboxBootRef.current!.notifs);
   const syncedNotifsRef = useRef<any[]>(initialInboxBootRef.current!.notifs);
+  const syncedNotifsOwnerUidRef = useRef<string | null>(initialInboxBootRef.current!.accountUid);
   const refreshInboxFnRef = useRef<(() => Promise<boolean>) | null>(null);
   const inboxFetchSucceededRef = useRef(true);
   const [socialUnreadPillVisible, setSocialUnreadPillVisible] = useState(false);
@@ -4935,15 +4967,20 @@ export default function App() {
   const [userId, setUserId] = useState("@newuser");
   const [mastiBaseUserId, setMastiBaseUserId] = useState<string | null>(null);
   const unreadNotificationCounts = useMemo(
-    () => getUnreadNotificationCounts(
-      syncedNotifs,
-      getCachedMastiBaseAliases([
-        appAuth.currentUser?.uid,
-        appAuth.currentUser?.email,
-        mastiBaseUserId,
-        userId,
-      ]),
-    ),
+    () => {
+      if (!appAuth.currentUser?.uid) {
+        return { total: 0, likes: 0, friends: 0, comments: 0 };
+      }
+      return getUnreadNotificationCounts(
+        syncedNotifs,
+        getCachedMastiBaseAliases([
+          appAuth.currentUser?.uid,
+          appAuth.currentUser?.email,
+          mastiBaseUserId,
+          !isPlaceholderProfileHandle(userId) ? userId : null,
+        ]),
+      );
+    },
     [syncedNotifs, userId, mastiBaseUserId, appAuth.currentUser?.uid, appAuth.currentUser?.email],
   );
   useEffect(() => () => {
@@ -5925,6 +5962,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [shareOpenedFromProfile, setShareOpenedFromProfile] = useState(false);
   const [shareSearchQuery, setShareSearchQuery] = useState('');
   const [videoComments, setVideoComments] = useState<Record<string, any[]>>({});
+  const videoCommentsRef = useRef<Record<string, any[]>>(videoComments);
+  videoCommentsRef.current = videoComments;
+  const commentLikePendingRef = useRef<Record<string, boolean>>({});
+  const commentLikeInFlightRef = useRef<Record<string, boolean>>({});
   const [commentText, setCommentText] = useState('');
   const [editingComment, setEditingComment] = useState<{ id: string; videoId: string; originalText: string } | null>(null);
   const [commentActionBusyId, setCommentActionBusyId] = useState<string | null>(null);
@@ -6907,17 +6948,21 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   }, []);
 
   useEffect(() => {
-    const accountId =
-      appAuth.currentUser?.uid ||
-      appAuth.currentUser?.email ||
-      mastiBaseUserId ||
-      'local_user';
+    const accountId = appAuth.currentUser?.uid || null;
+    if (!accountId) {
+      if (socialUnreadPillTimerRef.current) {
+        clearTimeout(socialUnreadPillTimerRef.current);
+        socialUnreadPillTimerRef.current = null;
+      }
+      setSocialUnreadPillVisible(false);
+      return;
+    }
     const currentAccountAliasSet = new Set(
       getCachedMastiBaseAliases([
         accountId,
         appAuth.currentUser?.email,
         mastiBaseUserId,
-        userId,
+        !isPlaceholderProfileHandle(userId) ? userId : null,
       ])
         .filter(Boolean)
         .map((v) => String(v).trim().replace(/^@+/, '').toLowerCase()),
@@ -6926,7 +6971,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     const unreadSocialIds = new Set<string>();
     dedupeNotificationsSemantic(syncedNotifs).forEach((notification) => {
       if (notification?.read || notification?.isRead) return;
-      if (!isValidRealNotificationActor(notification)) return;
+      if (!doesNotificationTargetAliases(notification, currentAccountAliasSet)) return;
       const id = notification?.id ?? notification?.notificationId;
       if (id === undefined || id === null) return;
       const type = String(notification?.type ?? notification?.notificationType ?? '')
@@ -15083,6 +15128,7 @@ useEffect(() => {
       previousShownSocialIdsRef.current = { accountId: '', reopenSeq: -1, ids: new Set<string>() };
       setSocialPillReopenSeq((s) => s + 1);
       if (!user?.uid) {
+        syncedNotifsOwnerUidRef.current = null;
         setSyncedNotifs([]);
         syncedNotifsRef.current = [];
         setNotificationsLoadedForUid(null);
@@ -15094,9 +15140,10 @@ useEffect(() => {
         ]);
         const restored = readCachedInboxNotificationsSync(user.uid, bootAliases);
         const keepCurrent =
-          notificationsLoadedForUid === user.uid && syncedNotifsRef.current.length > 0
+          syncedNotifsOwnerUidRef.current === user.uid && syncedNotifsRef.current.length > 0
             ? mergeInboxNotifications(restored, syncedNotifsRef.current)
             : restored;
+        syncedNotifsOwnerUidRef.current = user.uid;
         syncedNotifsRef.current = keepCurrent;
         setSyncedNotifs(keepCurrent);
         setNotificationsLoadedForUid(user.uid);
@@ -15695,6 +15742,41 @@ useEffect(() => {
         // profileImage saved DP ko overwrite kar deta tha (DP disappear bug)
         setIsLoggedIn(true);
 
+        const isFirstTimeAccountCreation = Boolean(
+          !isMasterAdmin &&
+            !saved?.welcomeNotifSent &&
+            (user?.isNewUser === true || isFreshSignupUid(accountId) || isFirstFirebaseSignIn(user)),
+        );
+        if (isFirstTimeAccountCreation) {
+          const welcomeAliases = Array.from(
+            new Set(
+              [
+                accountId,
+                user.email?.trim().toLowerCase(),
+                persistedMastiBaseUserId,
+                !isPlaceholderProfileHandle(persistedUserId) ? persistedUserId : null,
+              ].filter(Boolean) as string[],
+            ),
+          );
+          void deliverFirstTimeWelcomeNotice({
+            recipientId: accountId,
+            recipientAliases: welcomeAliases,
+            recipientName: persistedName,
+          }).then((createdWelcome) => {
+            clearFreshSignupUid(accountId);
+            void saveProfileCoreRecord(accountId, { welcomeNotifSent: true }).catch(() => {});
+            if (createdWelcome && appAuth.currentUser?.uid === accountId) {
+              const baseNotifs = syncedNotifsOwnerUidRef.current === accountId ? syncedNotifsRef.current : [];
+              const nextMerged = mergeInboxNotifications([createdWelcome], baseNotifs);
+              syncedNotifsOwnerUidRef.current = accountId;
+              syncedNotifsRef.current = nextMerged;
+              setSyncedNotifs(nextMerged);
+              setNotifUnreadCount(getUnreadNotificationCounts(nextMerged, welcomeAliases).total);
+              writeCachedInboxNotificationsSync(accountId, nextMerged, welcomeAliases);
+            }
+          });
+        }
+
         // Immediately refresh feed + bookmarks in parallel right on login (no waiting 30s poll).
         if (inFlightFeedFetchRef.current && !inFlightFeedHadSocialSyncRef.current) {
           inFlightFeedFetchRef.current = null;
@@ -16272,6 +16354,32 @@ useEffect(() => {
                   ...(syncedOnBoot?.token ? { token: syncedOnBoot.token } : {}),
                   ...(syncedOnBoot?.apiKey ? { apiKey: syncedOnBoot.apiKey } : {}),
                 });
+                if (!isMasterAdmin && resolvedBootMbId) {
+                  const expandedWelcomeAliases = Array.from(
+                    new Set(
+                      [
+                        accountId,
+                        effectiveSyncEmail,
+                        resolvedBootMbId,
+                        !isPlaceholderProfileHandle(finalBootHandle) ? finalBootHandle : null,
+                      ].filter(Boolean) as string[],
+                    ),
+                  );
+                  if (hasReceivedFirstTimeWelcomeNotice(expandedWelcomeAliases)) {
+                    markFirstTimeWelcomeNoticeSent(expandedWelcomeAliases);
+                  }
+                  if (
+                    syncedNotifsRef.current.length > 0 &&
+                    syncedNotifsOwnerUidRef.current === accountId &&
+                    appAuth.currentUser?.uid === accountId
+                  ) {
+                    writeCachedInboxNotificationsSync(
+                      accountId,
+                      syncedNotifsRef.current,
+                      expandedWelcomeAliases,
+                    );
+                  }
+                }
               }
               if (
                 (isMasterAdmin || parseMastiBaseVerifiedFlag(syncedOnBoot?.isVerified)) &&
@@ -16379,10 +16487,35 @@ useEffect(() => {
     try {
       const mastiLookupId = String(mastiBaseUserId || email || cleanHandle || uid || '').trim();
       if (!mastiLookupId) return;
-      const [mbFollowersRes, mbFollowingRes] = await Promise.all([
+      let [mbFollowersRes, mbFollowingRes] = await Promise.all([
         getMastiBaseFollowers(mastiLookupId),
         getMastiBaseFollowing(mastiLookupId),
       ]);
+      const ownFallbacks = Array.from(
+        new Set(
+          [email, cleanHandle, uid]
+            .map((v) => String(v ?? '').trim())
+            .filter((v) => Boolean(v) && v !== mastiLookupId),
+        ),
+      );
+      if ((mbFollowersRes.fromFallback || mbFollowersRes.followers.length === 0) && ownFallbacks.length > 0) {
+        for (const fb of ownFallbacks) {
+          const cand = await getMastiBaseFollowers(fb);
+          if (!cand.fromFallback && (cand.followers.length > 0 || mbFollowersRes.fromFallback)) {
+            mbFollowersRes = cand;
+            if (cand.followers.length > 0) break;
+          }
+        }
+      }
+      if ((mbFollowingRes.fromFallback || mbFollowingRes.following.length === 0) && ownFallbacks.length > 0) {
+        for (const fb of ownFallbacks) {
+          const cand = await getMastiBaseFollowing(fb);
+          if (!cand.fromFallback && (cand.following.length > 0 || mbFollowingRes.fromFallback)) {
+            mbFollowingRes = cand;
+            if (cand.following.length > 0) break;
+          }
+        }
+      }
       if (hydratedProfileUidRef.current !== uid || appAuth.currentUser?.uid !== uid) return;
       if (followInFlightKeysRef.current.size > 0 || lastLocalFollowActionAtRef.current > fetchStartedAt) {
         return;
@@ -17093,7 +17226,7 @@ useEffect(() => {
       selectedUser.user || selectedUser.userId || selectedUser.username || followQueryCandidates[0],
     ).trim();
     const fetchStartedAt = Date.now();
-    const probeCandidates = followQueryCandidates.slice(0, 3);
+    const probeCandidates = followQueryCandidates.slice(0, 4);
     const [primaryFollowersRes, primaryFollowingRes] = await Promise.all([
       getMastiBaseFollowers(probeCandidates[0]),
       getMastiBaseFollowing(probeCandidates[0]),
@@ -17137,14 +17270,30 @@ useEffect(() => {
       mbFollowersRes && !mbFollowersRes.fromFallback ? mbFollowersRes.total : undefined;
     const nextFollowingCount =
       mbFollowingRes && !mbFollowingRes.fromFallback ? mbFollowingRes.total : undefined;
+    const hasResolvedUsrCandidate = probeCandidates.some((c) => /^usr_/i.test(c));
+    const currentSelectedRef = selectedUserRef.current;
+    const preserveRemoteFollowers = Boolean(
+      !hasResolvedUsrCandidate &&
+        Array.isArray(currentSelectedRef?.remoteFollowersList) &&
+        currentSelectedRef.remoteFollowersList.length > 0 &&
+        nextFollowersList?.length === 0 &&
+        (currentSelectedRef.remoteFollowersCount ?? 0) > 0,
+    );
+    const preserveRemoteFollowing = Boolean(
+      !hasResolvedUsrCandidate &&
+        Array.isArray(currentSelectedRef?.remoteFollowingList) &&
+        currentSelectedRef.remoteFollowingList.length > 0 &&
+        nextFollowingList?.length === 0 &&
+        (currentSelectedRef.remoteFollowingCount ?? 0) > 0,
+    );
 
-    if (nextFollowersList) {
+    if (nextFollowersList && !preserveRemoteFollowers) {
       const nextSig = followRecordsSignature(nextFollowersList);
       setSelectedProfileFollowersList((prev) =>
         followRecordsSignature(prev) === nextSig ? prev : nextFollowersList,
       );
     }
-    if (nextFollowingList) {
+    if (nextFollowingList && !preserveRemoteFollowing) {
       const nextSig = followRecordsSignature(nextFollowingList);
       setSelectedProfileFollowingList((prev) =>
         followRecordsSignature(prev) === nextSig ? prev : nextFollowingList,
@@ -17167,8 +17316,8 @@ useEffect(() => {
         }
         return {
           ...prev,
-          ...(typeof nextFollowersCount === 'number' ? { followers: nextFollowersCount } : {}),
-          ...(typeof nextFollowingCount === 'number' ? { following: nextFollowingCount } : {}),
+          ...(typeof nextFollowersCount === 'number' && !preserveRemoteFollowers ? { followers: nextFollowersCount } : {}),
+          ...(typeof nextFollowingCount === 'number' && !preserveRemoteFollowing ? { following: nextFollowingCount } : {}),
         };
       });
       setSelectedUser((prev: any) => {
@@ -17177,12 +17326,14 @@ useEffect(() => {
           Array.isArray(prev.remoteFollowersList) &&
           prev.remoteFollowersList.length > 0 &&
           nextFollowersList?.length === 0 &&
-          (prev.remoteFollowersCount ?? 0) > 0;
+          (prev.remoteFollowersCount ?? 0) > 0 &&
+          !hasResolvedUsrCandidate;
         const keepRemoteFollowing =
           Array.isArray(prev.remoteFollowingList) &&
           prev.remoteFollowingList.length > 0 &&
           nextFollowingList?.length === 0 &&
-          (prev.remoteFollowingCount ?? 0) > 0;
+          (prev.remoteFollowingCount ?? 0) > 0 &&
+          !hasResolvedUsrCandidate;
         return {
           ...prev,
           remoteHasFollowLists: true,
@@ -17696,25 +17847,31 @@ useEffect(() => {
   };
 
   // Restore each account's Inbox snapshot synchronously before any remote poll starts.
-  // Also merges any AsyncStorage backup without ever resetting already-loaded rows to empty.
+  // Strictly keyed to the signed-in UID so switching or creating an account never leaks old rows.
   useEffect(() => {
-    const accountUid =
-      appAuth.currentUser?.uid ||
-      appAuth.currentUser?.email ||
-      'local_user';
+    const accountUid = appAuth.currentUser?.uid || null;
+    if (!accountUid) {
+      syncedNotifsOwnerUidRef.current = null;
+      syncedNotifsRef.current = [];
+      setSyncedNotifs([]);
+      setNotifUnreadCount(0);
+      setNotificationsLoadedForUid(null);
+      return;
+    }
     let cancelled = false;
 
     const syncAliases = resolveAccountProfileAliasesSync(
-      appAuth.currentUser?.uid,
+      accountUid,
       appAuth.currentUser?.email,
       [mastiBaseUserId, !isPlaceholderProfileHandle(userId) ? userId : null],
     );
     const syncRestored = readCachedInboxNotificationsSync(accountUid, syncAliases);
     const initialMerged =
-      notificationsLoadedForUid === accountUid && syncedNotifsRef.current.length > 0
+      syncedNotifsOwnerUidRef.current === accountUid && syncedNotifsRef.current.length > 0
         ? mergeInboxNotifications(syncRestored, syncedNotifsRef.current)
         : syncRestored;
 
+    syncedNotifsOwnerUidRef.current = accountUid;
     syncedNotifsRef.current = initialMerged;
     setSyncedNotifs(initialMerged);
     setNotifUnreadCount(
@@ -17728,23 +17885,39 @@ useEffect(() => {
     );
     setNotificationsLoadedForUid(accountUid);
 
+    const normRestoreSet = new Set(
+      [accountUid, appAuth.currentUser?.email, mastiBaseUserId, !isPlaceholderProfileHandle(userId) ? userId : null, ...syncAliases]
+        .filter(Boolean)
+        .flatMap((v) => {
+          const norm = normalizedIdentity(v);
+          if (!norm) return [];
+          const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
+          return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
+        }),
+    );
+
     const storageKey = `${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${accountUid}`;
     AsyncStorage.getItem(storageKey)
       .then(raw => {
-        if (cancelled) return;
+        if (cancelled || appAuth.currentUser?.uid !== accountUid) return;
         let asyncParsed: any[] = [];
         try {
           const parsed = raw ? JSON.parse(raw) : [];
           if (Array.isArray(parsed)) {
             asyncParsed = parsed.filter(
-              (item) => isValidRealNotificationActor(item) && !isNotificationDismissed(item),
+              (item) =>
+                item &&
+                !isNotificationDismissed(item) &&
+                doesNotificationTargetAliases(item, normRestoreSet),
             );
           }
         } catch {
           asyncParsed = [];
         }
         if (asyncParsed.length === 0) return;
-        const merged = mergeInboxNotifications(asyncParsed, syncedNotifsRef.current);
+        const baseList = syncedNotifsOwnerUidRef.current === accountUid ? syncedNotifsRef.current : [];
+        const merged = mergeInboxNotifications(asyncParsed, baseList);
+        syncedNotifsOwnerUidRef.current = accountUid;
         syncedNotifsRef.current = merged;
         setSyncedNotifs(merged);
         setNotifUnreadCount(
@@ -17769,11 +17942,14 @@ useEffect(() => {
 
   // Save both new activity and read state under the active account's UID & aliases.
   useEffect(() => {
-    const accountUid =
-      appAuth.currentUser?.uid ||
-      appAuth.currentUser?.email ||
-      'local_user';
-    if (!accountUid || notificationsLoadedForUid !== accountUid) return;
+    const accountUid = appAuth.currentUser?.uid || null;
+    if (
+      !accountUid ||
+      notificationsLoadedForUid !== accountUid ||
+      syncedNotifsOwnerUidRef.current !== accountUid
+    ) {
+      return;
+    }
     const activeAliases = [
       accountUid,
       appAuth.currentUser?.email,
@@ -17823,7 +17999,7 @@ useEffect(() => {
     const unprefixedHandle = !isPlaceholderProfileHandle(userId)
       ? String(userId ?? '').trim().replace(/^@+/, '')
       : '';
-    const accountUid = authUid || email || 'local_user';
+    const accountUid = authUid || null;
     if (!accountUid || notificationsLoadedForUid !== accountUid) return;
 
     const derivedOwnerAliases = ownedCreatorAliasesKey ? ownedCreatorAliasesKey.split(',').filter(Boolean) : [];
@@ -17843,6 +18019,7 @@ useEffect(() => {
       ...getCachedMastiBaseAliases(baseOwnerIds),
     ]));
     if (notificationOwnerIds.length === 0) {
+      syncedNotifsOwnerUidRef.current = accountUid;
       setSyncedNotifs([]);
       syncedNotifsRef.current = [];
       setNotifUnreadCount(0);
@@ -17855,7 +18032,7 @@ useEffect(() => {
     const applyReadStateToList = (list: any[]) => {
       const localReadIds = getLocalReadNotificationIds();
       const existingReadMap = new Map<string, boolean>();
-      syncedNotifsRef.current.forEach((n) => {
+      (syncedNotifsOwnerUidRef.current === accountUid ? syncedNotifsRef.current : []).forEach((n) => {
         const id = String(n?.id || n?.notificationId || '').replace(/^fs_/, '');
         if (id && (n?.read || n?.isRead)) existingReadMap.set(id, true);
       });
@@ -17867,6 +18044,7 @@ useEffect(() => {
     };
 
     const mergeAndPublishNotifications = (incomingList: any[], aliasesForCount: string[]) => {
+      if (disposed || appAuth.currentUser?.uid !== accountUid) return [];
       const expandedAliases = Array.from(new Set([...aliasesForCount, ...getCachedMastiBaseAliases(aliasesForCount)]));
       const normOwnerSet = new Set(
         expandedAliases
@@ -17878,23 +18056,40 @@ useEffect(() => {
           })
           .filter(Boolean),
       );
-      const socialTypes = new Set(['like', 'comment', 'share', 'save', 'follow']);
+      const isOwnedIfVideoNotification = (n: any) => {
+        if (!doesNotificationTargetAliases(n, normOwnerSet)) return false;
+        const rawType = String(n?.type || n?.notificationType || '').trim().toLowerCase();
+        const notifMediaId = n?.videoId || n?.mediaId;
+        if (['like', 'comment', 'share', 'save', 'bookmark'].includes(rawType) && notifMediaId) {
+          const relatedVideo = videos.find(
+            (v) =>
+              normalizedMediaIdentity(v.id) === normalizedMediaIdentity(notifMediaId) ||
+              normalizedMediaIdentity(v.backendVideoId) === normalizedMediaIdentity(notifMediaId) ||
+              normalizedMediaIdentity(v.mediaId) === normalizedMediaIdentity(notifMediaId),
+          );
+          if (relatedVideo && !isVideoOwnedByCurrentUser(relatedVideo)) {
+            return false;
+          }
+        }
+        return true;
+      };
       const normalizedIncoming = applyReadStateToList(incomingList)
         .map((n: any) => ({
           ...n,
           fromUserName: n.fromUserName || notificationActorLabel(n),
         }))
-        .filter((n: any) => isValidRealNotificationActor(n) && !isNotificationDismissed(n));
+        .filter(
+          (n: any) => !isNotificationDismissed(n) && isOwnedIfVideoNotification(n),
+        );
 
-      const merged = mergeInboxNotifications(normalizedIncoming, syncedNotifsRef.current).filter((n: any) => {
-        const rawType = String(n?.type || n?.notificationType || '').trim().toLowerCase();
-        if (rawType === 'chat' || rawType === 'direct_chat_message') return false;
-        if (socialTypes.has(rawType)) {
-          const actorTokens = extractNotificationActorTokens(n);
-          if (actorTokens.some((tok) => normOwnerSet.has(tok))) return false;
-        }
-        return true;
-      });
+      const baseExisting =
+        syncedNotifsOwnerUidRef.current === accountUid
+          ? syncedNotifsRef.current.filter((n: any) => isOwnedIfVideoNotification(n))
+          : [];
+      const merged = mergeInboxNotifications(normalizedIncoming, baseExisting).filter((n: any) =>
+        isOwnedIfVideoNotification(n),
+      );
+      syncedNotifsOwnerUidRef.current = accountUid;
       syncedNotifsRef.current = merged;
       setSyncedNotifs(merged);
       setNotifUnreadCount(getUnreadNotificationCounts(merged, expandedAliases).total);
@@ -18113,10 +18308,10 @@ useEffect(() => {
     item?.accountId || item?.ownerAccountId || item?.creatorAccountId || item?.ownerId || item?.user;
 
   const isVideoOwnedByCurrentUser = (item: any) => {
-    if (!item) return false;
+    if (!item || !appAuth.currentUser?.uid) return false;
     const currentUid = appAuth.currentUser?.uid;
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
-    const currentHandle = normalizedIdentity(userId);
+    const currentHandle = !isPlaceholderProfileHandle(userId) ? normalizedIdentity(userId) : '';
     const videoHandle = normalizedIdentity(
       item.user || item.userId || item.username || item.userName || item.profile?.username || item.profile?.name
     );
@@ -18126,7 +18321,7 @@ useEffect(() => {
       currentUid,
       currentEmail,
       mastiBaseUserId,
-      userId,
+      currentHandle,
     );
 
     return (
@@ -18151,10 +18346,7 @@ useEffect(() => {
         String(item.backendUserId ?? '') === String(mastiBaseUserId) ||
         String(item.profile?.mastiBaseUserId ?? '') === String(mastiBaseUserId) ||
         ownerIdentities.includes(normalizedIdentity(mastiBaseUserId))
-      )) ||
-      item.user === userId ||
-      item.userId === userId ||
-      Boolean(profilePlaybackUserId && normalizedIdentity(profilePlaybackUserId) === currentHandle)
+      ))
     );
   };
 
@@ -18361,8 +18553,10 @@ useEffect(() => {
         resultRecAliases.some(alias => myNormAliases.has(alias)) &&
         !myNormAliases.has(normalizedIdentity(result.senderId));
 
-      if (isTargetMe) {
-        const nextMerged = mergeInboxNotifications([result], syncedNotifsRef.current);
+      if (isTargetMe && actor.uid && appAuth.currentUser?.uid === actor.uid) {
+        const baseNotifs = syncedNotifsOwnerUidRef.current === actor.uid ? syncedNotifsRef.current : [];
+        const nextMerged = mergeInboxNotifications([result], baseNotifs);
+        syncedNotifsOwnerUidRef.current = actor.uid;
         syncedNotifsRef.current = nextMerged;
         setSyncedNotifs(nextMerged);
         setNotifUnreadCount(getUnreadNotificationCounts(nextMerged, currentAliases).total);
@@ -18387,11 +18581,21 @@ useEffect(() => {
 
   const notifyVideoOwner = async (item: any, type: 'like' | 'comment' | 'share' | 'save', extra: Record<string, any> = {}) => {
     if (!item?.id) return;
+    if (isVideoOwnedByCurrentUser(item)) return;
     const baseOwnerAliases = getVideoOwnerIdentities(item);
     const ownerAliases = Array.from(new Set([
       ...baseOwnerAliases,
       ...getCachedMastiBaseAliases(baseOwnerAliases),
     ]));
+    const actor = resolveCurrentSocialActorIdentity();
+    const actorSelfSet = new Set(
+      [...actor.aliases, actor.uid, actor.email, actor.mastiBaseUserId, actor.actorHandle]
+        .map(normalizedIdentity)
+        .filter(Boolean),
+    );
+    if (ownerAliases.some((a) => actorSelfSet.has(normalizedIdentity(a)))) {
+      return;
+    }
     const ownerNotificationId =
       item?.backendUserId ||
       item?.profile?.mastiBaseUserId ||
@@ -33014,6 +33218,144 @@ setShowCamera(true);
       }
     };
 
+    const handleToggleLikeComment = async (cm: any) => {
+      if (!currentVideoItem?.id || !cm || !appAuth.currentUser?.uid) return;
+      const videoId = currentVideoItem.id;
+      const mediaId = String(videoId ?? '').trim().replace(/^db-/, '');
+      const commentId = String(cm?.id ?? cm?._id ?? cm?.commentId ?? '').trim();
+      if (!mediaId || !commentId) return;
+
+      const actor = resolveCurrentSocialActorIdentity();
+      const authHeaders = getMastiBaseAuthHeaders();
+      const actorId = String(
+        authHeaders['x-user-id'] ||
+          actor.mastiBaseUserId ||
+          getLikeActorId() ||
+          actor.actorId ||
+          '',
+      ).trim();
+      if (!actorId) return;
+
+      const latestList = resolveVideoCommentList(videoId, videoCommentsRef.current);
+      const latestItem =
+        latestList.find(
+          (entry: any) => String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim() === commentId,
+        ) || cm;
+      const currentIsLiked = Boolean(
+        latestItem?.isLiked ?? latestItem?.likedByMe ?? latestItem?.liked,
+      );
+      const currentLikes = Math.max(
+        0,
+        Math.floor(Number(latestItem?.likes ?? latestItem?.likesCount ?? 0) || 0),
+      );
+      const nextLiked = !currentIsLiked;
+      const optimisticLikes = nextLiked
+        ? currentLikes + 1
+        : Math.max(0, currentLikes - 1);
+      const commentBodyText = resolveCommentText(latestItem);
+      const authorTokens = extractCommentAuthorTokens(latestItem);
+      const nowTs = Date.now();
+
+      saveLocalCommentLikeState({
+        mediaId,
+        commentId,
+        liked: nextLiked,
+        likesCount: optimisticLikes,
+        viewerId: actorId,
+        commentText: commentBodyText,
+        authorKeys: authorTokens,
+        synced: false,
+        updatedAt: nowTs,
+      });
+
+      const optimisticList = latestList.map((entry: any) => {
+        const entryId = String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim();
+        if (entryId !== commentId) return entry;
+        return {
+          ...entry,
+          id: entryId || entry?.id,
+          isLiked: nextLiked,
+          likedByMe: nextLiked,
+          likes: optimisticLikes,
+          likesCount: optimisticLikes,
+          likeUpdatedAt: nowTs,
+        };
+      });
+      await persistCommentListLocalAndMirror(videoId, optimisticList);
+
+      if (currentVideoItem?.isSponsoredAd || commentId.startsWith('c_')) {
+        return;
+      }
+
+      const lockKey = `${mediaId}:${commentId}`;
+      commentLikePendingRef.current[lockKey] = nextLiked;
+      if (commentLikeInFlightRef.current[lockKey]) {
+        return;
+      }
+
+      commentLikeInFlightRef.current[lockKey] = true;
+      try {
+        while (typeof commentLikePendingRef.current[lockKey] === 'boolean') {
+          const targetLiked = commentLikePendingRef.current[lockKey] as boolean;
+          delete commentLikePendingRef.current[lockKey];
+
+          const curLatestList = resolveVideoCommentList(videoId, videoCommentsRef.current);
+          const curItem = curLatestList.find(
+            (entry: any) => String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim() === commentId,
+          );
+          const curCount = Math.max(
+            targetLiked ? 1 : 0,
+            Math.floor(Number(curItem?.likes ?? curItem?.likesCount ?? optimisticLikes) || 0),
+          );
+
+          const res = await likeMastiBaseComment({
+            mediaId,
+            commentId,
+            userId: actorId,
+            userName: actor.actorName || actorId,
+            userAvatar: actor.actorDp || '',
+            like: targetLiked,
+            likesCount: curCount,
+            commentText: commentBodyText,
+            authorKeys: authorTokens,
+          });
+
+          if (
+            !res.fromFallback &&
+            commentLikePendingRef.current[lockKey] === undefined
+          ) {
+            const confirmedLiked =
+              typeof res.isLiked === 'boolean' ? res.isLiked : targetLiked;
+            const confirmedCount =
+              typeof res.likesCount === 'number' && Number.isFinite(res.likesCount)
+                ? Math.max(confirmedLiked ? 1 : 0, Math.floor(res.likesCount))
+                : curCount;
+            const syncedTs = Date.now();
+            const afterList = resolveVideoCommentList(videoId, videoCommentsRef.current).map(
+              (entry: any) => {
+                const entryId = String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim();
+                if (entryId !== commentId) return entry;
+                return {
+                  ...entry,
+                  id: entryId || entry?.id,
+                  isLiked: confirmedLiked,
+                  likedByMe: confirmedLiked,
+                  likes: confirmedCount,
+                  likesCount: confirmedCount,
+                  likeUpdatedAt: syncedTs,
+                };
+              },
+            );
+            await persistCommentListLocalAndMirror(videoId, afterList);
+          }
+        }
+      } catch (err) {
+        console.warn('[Comments] Comment like sync failed, keeping local like state:', err);
+      } finally {
+        delete commentLikeInFlightRef.current[lockKey];
+      }
+    };
+
     const handleDeleteCommentItem = (cm: any) => {
       if (!currentVideoItem?.id || !cm?.id) return;
       const videoId = currentVideoItem.id;
@@ -33162,11 +33504,9 @@ setShowCamera(true);
         aliases.forEach((k) => {
           commentsLoadedFromServerRef.current[k] = true;
         });
-        if (currentVideoItem?.isSponsoredAd) {
-          try {
-            localStorage.setItem(`@masti_comments_${videoId}`, JSON.stringify(optimisticAdded));
-          } catch {}
-        }
+        try {
+          localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(optimisticAdded));
+        } catch {}
         const next = { ...prev };
         aliases.forEach((k) => {
           next[k] = optimisticAdded;
@@ -33193,35 +33533,93 @@ setShowCamera(true);
           if (response.success === false) {
             throw new Error(response.error || 'Could not save this comment.');
           }
-          const serverComment = response?.comment && typeof response.comment === 'object'
-            ? response.comment
-            : null;
-          const reconciledCmt = {
-            ...newCmt,
-            ...(serverComment?.id ? { id: String(serverComment.id) } : {}),
-            ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
-          };
+          const serverComment =
+            response?.comment && typeof response.comment === 'object'
+              ? response.comment
+              : response?.data && typeof response.data === 'object'
+                ? response.data
+                : null;
+          const serverCommentId = serverComment?.id ? String(serverComment.id).trim() : '';
+          let wasLikedWhilePosting = false;
+          let likedCountWhilePosting = 0;
+
           let cleanListLen = 1;
+          let cleanReconciledList: any[] = [];
           setVideoComments(prev => {
             const aliases = getLikeIdAliases(videoId);
             const existing = resolveVideoCommentList(videoId, prev);
-            const replaced = existing.map((cm) =>
-              cm.id === newCmt.id ? reconciledCmt : cm,
-            );
+            const replaced = existing.map((cm) => {
+              if (cm.id !== newCmt.id) return cm;
+              wasLikedWhilePosting = Boolean(cm.isLiked ?? cm.likedByMe ?? cm.liked);
+              likedCountWhilePosting = Math.max(
+                wasLikedWhilePosting ? 1 : 0,
+                Math.floor(Number(cm.likes ?? cm.likesCount ?? 0) || 0),
+              );
+              const serverLikes = Math.max(
+                0,
+                Math.floor(Number(serverComment?.likesCount ?? serverComment?.likes ?? 0) || 0),
+              );
+              const nextLikes = wasLikedWhilePosting
+                ? Math.max(likedCountWhilePosting, serverLikes, 1)
+                : serverLikes;
+              return {
+                ...newCmt,
+                ...(serverCommentId ? { id: serverCommentId } : {}),
+                ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
+                isLiked: wasLikedWhilePosting,
+                likedByMe: wasLikedWhilePosting,
+                likes: nextLikes,
+                likesCount: nextLikes,
+              };
+            });
             const cleanList = filterOutDeletedCommentsForVideo(mediaId, replaced);
+            cleanReconciledList = cleanList;
             cleanListLen = cleanList.length;
+            try {
+              localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(cleanList));
+            } catch {}
             const next = { ...prev };
             aliases.forEach((k) => {
               next[k] = cleanList;
             });
             return next;
           });
+          if (wasLikedWhilePosting && serverCommentId && serverCommentId !== newCmt.id) {
+            const syncViewerId = String(
+              getMastiBaseAuthHeaders()['x-user-id'] || cmtActor.mastiBaseUserId || actorId,
+            ).trim();
+            migrateLocalCommentLikeId({
+              mediaId,
+              oldCommentId: newCmt.id,
+              newCommentId: serverCommentId,
+              viewerId: syncViewerId,
+              commentText: textToSave,
+              authorKeys: extractCommentAuthorTokens(newCmt),
+            });
+            void likeMastiBaseComment({
+              mediaId,
+              commentId: serverCommentId,
+              userId: syncViewerId,
+              userName: resolvedName,
+              userAvatar: resolvedAvatar,
+              like: true,
+              likesCount: Math.max(1, likedCountWhilePosting),
+              commentText: textToSave,
+              authorKeys: extractCommentAuthorTokens(newCmt),
+            });
+          }
           const confirmedCommentsCount =
             typeof response?.commentsCount === 'number' && Number.isFinite(response.commentsCount)
               ? response.commentsCount
               : cleanListLen;
           syncVideoCommentCountEverywhere(videoId, confirmedCommentsCount);
           notifyVideoOwner(currentVideoItem, 'comment', { comment: textToSave }).catch(() => {});
+          const reconciledCmt =
+            cleanReconciledList.find((c: any) => c.id === (serverCommentId || newCmt.id)) || {
+              ...newCmt,
+              ...(serverCommentId ? { id: serverCommentId } : {}),
+              ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
+            };
           await appendVideoCommentLive(videoId, reconciledCmt).catch(() => {});
         } catch (error) {
           const reverted = currentCommentsList.filter((comment) => comment.id !== newCmt.id);
@@ -33374,25 +33772,25 @@ setShowCamera(true);
                           )}
                         </View>
                       </View>
-                      <TouchableOpacity style={styles.commentLike} onPress={() => {
-                        const aliases = getLikeIdAliases(currentVideoItem?.id);
-                        setVideoComments(prev => {
-                          const existing = resolveVideoCommentList(currentVideoItem?.id, prev);
-                          const updated = existing.map(cm => {
-                            if (cm.id !== item.id) return cm;
-                            const nextLiked = !cm.isLiked;
-                            const nextLikes = Math.max(0, (Number(cm.likes) || 0) + (nextLiked ? 1 : -1));
-                            return { ...cm, isLiked: nextLiked, likes: nextLikes };
-                          });
-                          const next = { ...prev };
-                          aliases.forEach((k) => {
-                            next[k] = updated;
-                          });
-                          return next;
-                        });
-                      }}>
-                        <Ionicons name={item.isLiked || item.likes > 0 ? "heart" : "heart-outline"} size={16} color={item.isLiked ? "#FE2C55" : "#71717a"} />
-                        {item.likes > 0 && <Text style={styles.likeCount}>{item.likes}</Text>}
+                      <TouchableOpacity
+                        style={styles.commentLike}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        onPress={() => requireAuth(() => { void handleToggleLikeComment(item); })}
+                      >
+                        {(() => {
+                          const cIsLiked = Boolean(item?.isLiked ?? item?.likedByMe ?? item?.liked);
+                          const cLikesCount = Math.max(0, Math.floor(Number(item?.likes ?? item?.likesCount ?? 0) || 0));
+                          return (
+                            <>
+                              <Ionicons
+                                name={cIsLiked || cLikesCount > 0 ? 'heart' : 'heart-outline'}
+                                size={16}
+                                color={cIsLiked ? '#FE2C55' : '#71717a'}
+                              />
+                              {cLikesCount > 0 && <Text style={[styles.likeCount, cIsLiked && { color: '#FE2C55' }]}>{cLikesCount}</Text>}
+                            </>
+                          );
+                        })()}
                       </TouchableOpacity>
                     </View>
                   );
@@ -38898,6 +39296,7 @@ setShowCamera(true);
                     if (!isValidRealNotificationActor(a)) return false;
 
                     const currentUid = appAuth.currentUser?.uid;
+                    if (!currentUid) return false;
                     const currentEmail = appAuth.currentUser?.email?.toLowerCase();
                     const derivedOwnerAliases = ownedCreatorAliasesKey ? ownedCreatorAliasesKey.split(',').filter(Boolean) : [];
                     const rawCurrentHandles = [
@@ -38928,42 +39327,28 @@ setShowCamera(true);
                           .filter(Boolean),
                       ),
                     );
+                    const currentHandleSet = new Set(currentHandles);
 
-                    const actorKeys = extractNotificationActorTokens(a);
-                    if (
-                      ['like', 'comment', 'share', 'save', 'follow'].includes(activityType) &&
-                      actorKeys.some(k => currentHandles.includes(k))
-                    ) {
+                    // Strict fail-closed recipient check for ALL notifications (social + system/welcome/admin)
+                    if (!doesNotificationTargetAliases(a, currentHandleSet)) {
                       return false;
                     }
 
                     if (['like', 'comment', 'share', 'save', 'follow'].includes(activityType)) {
-                      const cleanRec = normalizedIdentity(a.recipientId);
-                      const cleanOwner = normalizedIdentity(a.videoOwnerId);
-                      const allRecAliases = Array.from(
-                        new Set(
-                          [cleanRec, cleanOwner, ...(a.recipientAliases || []).map((v: any) => normalizedIdentity(v))]
-                            .flatMap((v) => {
-                              if (!v) return [];
-                              const local = v.includes('@') ? v.split('@')[0]?.trim() : '';
-                              return local && local !== 'user' && local !== 'newuser' ? [v, local] : [v];
-                            })
-                            .filter(Boolean),
-                        ),
-                      );
-
-                      const isTargeted =
-                        allRecAliases.length === 0 ||
-                        allRecAliases.some(alias => currentHandles.includes(alias));
-                      const relatedVideo = a.videoId
-                        ? videos.find(v =>
-                          normalizedMediaIdentity(v.id) === normalizedMediaIdentity(a.videoId) ||
-                          normalizedMediaIdentity(v.backendVideoId) === normalizedMediaIdentity(a.videoId) ||
-                          normalizedMediaIdentity(v.mediaId) === normalizedMediaIdentity(a.videoId)
-                        )
-                        : null;
-                      if (!isTargeted && !isVideoOwnedByCurrentUser(relatedVideo)) {
+                      const actorKeys = extractNotificationActorTokens(a);
+                      if (actorKeys.some(k => currentHandleSet.has(k))) {
                         return false;
+                      }
+                      const notifMediaId = a.videoId || a.mediaId;
+                      if (activityType !== 'follow' && notifMediaId) {
+                        const relatedVideo = videos.find(v =>
+                          normalizedMediaIdentity(v.id) === normalizedMediaIdentity(notifMediaId) ||
+                          normalizedMediaIdentity(v.backendVideoId) === normalizedMediaIdentity(notifMediaId) ||
+                          normalizedMediaIdentity(v.mediaId) === normalizedMediaIdentity(notifMediaId)
+                        );
+                        if (relatedVideo && !isVideoOwnedByCurrentUser(relatedVideo)) {
+                          return false;
+                        }
                       }
                     }
 
@@ -38991,6 +39376,10 @@ setShowCamera(true);
                   const activityType = String(activity.type ?? '').toLowerCase();
                   const activityTitleLower = String(activity.title ?? '').toLowerCase();
                   const activityMessageLower = String(activity.message ?? '').toLowerCase();
+                  const isWelcomeActivity = [
+                    'welcome',
+                    'admin_welcome',
+                  ].includes(activityType);
                   const isVerificationActivity = [
                     'verification',
                     'verify',
@@ -39025,6 +39414,7 @@ setShowCamera(true);
                     'earning',
                   ].includes(activityType);
                   const isMessageActivity =
+                    isWelcomeActivity ||
                     isVerificationActivity ||
                     isMonetizationActivity ||
                     isPayoutApprovedActivity ||
@@ -39202,11 +39592,11 @@ setShowCamera(true);
                         )}
                         <View style={{
                           position: 'absolute', bottom: -2, right: -2, width: 22, height: 22, borderRadius: 11,
-                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isVerificationActivity ? '#0095f6' : isPayoutRejectedActivity ? '#ef4444' : (isMonetizationActivity || isPayoutApprovedActivity) ? '#10b981' : isMessageActivity ? '#f4511e' : '#8b5cf6',
+                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isWelcomeActivity ? '#FE2C55' : isVerificationActivity ? '#0095f6' : isPayoutRejectedActivity ? '#ef4444' : (isMonetizationActivity || isPayoutApprovedActivity) ? '#10b981' : isMessageActivity ? '#f4511e' : '#8b5cf6',
                           alignItems: 'center', justifyContent: 'center', borderWidth: 1.5, borderColor: '#000'
                         }}>
                           <Ionicons
-                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isVerificationActivity ? 'checkmark-circle' : isPayoutRejectedActivity ? 'close-circle' : isPayoutApprovedActivity ? 'checkmark-circle' : isMonetizationActivity ? 'cash' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
+                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isWelcomeActivity ? 'sparkles' : isVerificationActivity ? 'checkmark-circle' : isPayoutRejectedActivity ? 'close-circle' : isPayoutApprovedActivity ? 'checkmark-circle' : isMonetizationActivity ? 'cash' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
                             size={11} color="#fff"
                           />
                         </View>
@@ -39240,7 +39630,16 @@ setShowCamera(true);
                             <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>{activity.userId}</Text>
                             {isCreatorVerified(activity) && <VerifiedBadge size={14} />}
                           </TouchableOpacity>
-                          {isVerificationActivity ? (
+                          {isWelcomeActivity ? (
+                            <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ marginTop: 2 }}>
+                              <Text style={{ color: '#FE2C55', fontSize: 13, fontWeight: '700' }}>
+                                {activity.title || 'Welcome to Masti Video! 🎉'}
+                              </Text>
+                              <Text style={{ color: '#fff', fontSize: 13, marginTop: 2, lineHeight: 18 }}>
+                                {activity.message || `Welcome to Masti Video! Aapka account ${MASTER_CREATOR_ADMIN_DISPLAY_NAME} par successfully ban gaya hai. Reels dekhein, apna talent share karein aur naye creators se judein! 🎬✨`}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : isVerificationActivity ? (
                             <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ marginTop: 2 }}>
                               <Text style={{ color: '#0095f6', fontSize: 13, fontWeight: '700' }}>
                                 {activity.title || 'Account Verified (Blue Tick)'}
@@ -39312,6 +39711,13 @@ setShowCamera(true);
                           <View style={{ width: 50, height: 64, borderRadius: 4, backgroundColor: '#222', marginLeft: 10, alignItems: 'center', justifyContent: 'center' }}>
                             <Ionicons name="videocam" size={20} color="#555" />
                           </View>
+                        )}
+                      </TouchableOpacity>
+                    ) : isWelcomeActivity ? (
+                      <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ alignItems: 'flex-end', marginLeft: 10 }}>
+                        <Ionicons name="sparkles" size={20} color="#FE2C55" />
+                        {Boolean(activity.time) && (
+                          <Text style={{ color: '#666', fontSize: 11, marginTop: 4 }}>{activity.time}</Text>
                         )}
                       </TouchableOpacity>
                     ) : isVerificationActivity ? (

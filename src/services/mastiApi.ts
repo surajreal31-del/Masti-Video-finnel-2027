@@ -500,6 +500,7 @@ export const mastiEndpoints = {
     like: '/api/v1/social/like',
     comments: (mediaId: string) => `/api/v1/social/comments/${encodeURIComponent(mediaId)}`,
     comment: '/api/v1/social/comment',
+    commentLike: (commentId: string) => `/api/v1/social/comments/${encodeURIComponent(commentId)}/like`,
     deleteComment: (commentId: string) => `/api/v1/social/comment/${encodeURIComponent(commentId)}`,
     follow: '/api/v1/social/follow',
     followers: (userId: string) => `/api/v1/social/followers/${encodeURIComponent(userId)}`,

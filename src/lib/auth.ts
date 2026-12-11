@@ -3,6 +3,7 @@ import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
+  getAdditionalUserInfo,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
@@ -133,7 +134,59 @@ const friendlyFirebaseAuthError = (err: any, fallback = 'Authentication failed.'
   }
 };
 
-const toAppUser = (fbUser: any) => ({
+const FRESH_SIGNUP_UID_PREFIX = '@masti_fresh_signup_uid_';
+
+export const markFreshSignupUid = (uid: unknown) => {
+  const cleanUid = String(uid ?? '').trim();
+  if (!cleanUid || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`${FRESH_SIGNUP_UID_PREFIX}${cleanUid}`, String(Date.now()));
+  } catch {}
+};
+
+export const isFreshSignupUid = (uid: unknown): boolean => {
+  const cleanUid = String(uid ?? '').trim();
+  if (!cleanUid || typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(`${FRESH_SIGNUP_UID_PREFIX}${cleanUid}`);
+    if (!raw) return false;
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 0 && Date.now() - ts > 15 * 60 * 1000) {
+      localStorage.removeItem(`${FRESH_SIGNUP_UID_PREFIX}${cleanUid}`);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const clearFreshSignupUid = (uid: unknown) => {
+  const cleanUid = String(uid ?? '').trim();
+  if (!cleanUid || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${FRESH_SIGNUP_UID_PREFIX}${cleanUid}`);
+  } catch {}
+};
+
+export const isFirstFirebaseSignIn = (fbUser: any): boolean => {
+  if (!fbUser || typeof fbUser !== 'object') return false;
+  if (fbUser.isNewUser === true) return true;
+  if (isFreshSignupUid(fbUser.uid)) return true;
+  const createdRaw = fbUser.metadata?.creationTime || fbUser.creationTime;
+  const lastSignInRaw = fbUser.metadata?.lastSignInTime || fbUser.lastSignInTime;
+  if (!createdRaw) return false;
+  const createdMs = Date.parse(String(createdRaw));
+  if (!Number.isFinite(createdMs)) return false;
+  const ageMs = Date.now() - createdMs;
+  if (ageMs < -120_000 || ageMs > 10 * 60 * 1000) return false;
+  if (!lastSignInRaw) return true;
+  const lastMs = Date.parse(String(lastSignInRaw));
+  if (!Number.isFinite(lastMs)) return true;
+  return Math.abs(lastMs - createdMs) <= 10_000;
+};
+
+const toAppUser = (fbUser: any, isNewUserOverride?: boolean) => ({
   uid: fbUser.uid,
   email: fbUser.email || (fbUser.phoneNumber ? `${fbUser.phoneNumber.replace(/\D/g, '')}@phone.firebase.masti.in` : ''),
   phoneNumber: fbUser.phoneNumber || '',
@@ -143,6 +196,9 @@ const toAppUser = (fbUser: any) => ({
   photoURL: fbUser.photoURL || '',
   emailVerified: Boolean(fbUser.emailVerified),
   providerId: fbUser.providerData?.[0]?.providerId || 'firebase',
+  creationTime: fbUser.metadata?.creationTime || fbUser.creationTime || '',
+  lastSignInTime: fbUser.metadata?.lastSignInTime || fbUser.lastSignInTime || '',
+  isNewUser: Boolean(isNewUserOverride || isFirstFirebaseSignIn(fbUser)),
 });
 
 const syncInFlightByUid = new Map<string, Promise<any>>();
@@ -1770,12 +1826,21 @@ export const completeGoogleRedirectSignIn = async () => {
       sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
     } catch {}
     if (result?.user) {
-      const appUser = toAppUser(result.user);
+      let isNew = false;
+      try {
+        isNew = Boolean(getAdditionalUserInfo(result)?.isNewUser || isFirstFirebaseSignIn(result.user));
+      } catch {
+        isNew = isFirstFirebaseSignIn(result.user);
+      }
+      if (isNew) {
+        markFreshSignupUid(result.user.uid);
+      }
+      const appUser = toAppUser(result.user, isNew);
       currentUser = appUser;
       persistSessionSnapshot(appUser);
       notifyAuthListeners(appUser, true);
       void syncUserWithMastiBase(result.user);
-      return { success: true, user: appUser };
+      return { success: true, user: appUser, isNewUser: isNew };
     }
     return null;
   } catch (err: any) {
@@ -1815,13 +1880,15 @@ export const signUpWithEmail = async (emailInput: string, pass: string) => {
     if (!auth) throw new Error('Firebase Auth unavailable');
     const cleanInput = String(emailInput || '').trim();
     const email = cleanInput.includes('@') ? cleanInput : `${cleanInput.toLowerCase()}@masti.in`;
-    const fbUser = (await createUserWithEmailAndPassword(auth, email, pass)).user;
-    const appUser = toAppUser(fbUser);
+    const cred = await createUserWithEmailAndPassword(auth, email, pass);
+    const fbUser = cred.user;
+    markFreshSignupUid(fbUser.uid);
+    const appUser = toAppUser(fbUser, true);
     currentUser = appUser;
     persistSessionSnapshot(appUser);
     notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
-    return { success: true, user: appUser };
+    return { success: true, user: appUser, isNewUser: true };
   } catch (err: any) {
     console.warn('[Firebase Auth] signUpWithEmail error:', err);
     return {
@@ -1926,22 +1993,42 @@ export const signInWithGoogle = async () => {
         };
       }
       const credential = GoogleAuthProvider.credential(nativeRes.idToken);
-      const fbUser = (await signInWithCredential(auth, credential)).user;
-      const appUser = toAppUser(fbUser);
+      const nativeCred = await signInWithCredential(auth, credential);
+      const fbUser = nativeCred.user;
+      let isNativeNew = false;
+      try {
+        isNativeNew = Boolean(getAdditionalUserInfo(nativeCred)?.isNewUser || isFirstFirebaseSignIn(fbUser));
+      } catch {
+        isNativeNew = isFirstFirebaseSignIn(fbUser);
+      }
+      if (isNativeNew) {
+        markFreshSignupUid(fbUser.uid);
+      }
+      const appUser = toAppUser(fbUser, isNativeNew);
       currentUser = appUser;
       persistSessionSnapshot(appUser);
       notifyAuthListeners(appUser, true);
       void syncUserWithMastiBase(fbUser);
-      return { success: true, user: appUser };
+      return { success: true, user: appUser, isNewUser: isNativeNew };
     }
 
-    const fbUser = (await signInWithPopup(auth, googleProvider)).user;
-    const appUser = toAppUser(fbUser);
+    const popupCred = await signInWithPopup(auth, googleProvider);
+    const fbUser = popupCred.user;
+    let isPopupNew = false;
+    try {
+      isPopupNew = Boolean(getAdditionalUserInfo(popupCred)?.isNewUser || isFirstFirebaseSignIn(fbUser));
+    } catch {
+      isPopupNew = isFirstFirebaseSignIn(fbUser);
+    }
+    if (isPopupNew) {
+      markFreshSignupUid(fbUser.uid);
+    }
+    const appUser = toAppUser(fbUser, isPopupNew);
     currentUser = appUser;
     persistSessionSnapshot(appUser);
     notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
-    return { success: true, user: appUser };
+    return { success: true, user: appUser, isNewUser: isPopupNew };
   } catch (err: any) {
     const code = String(err?.code || '');
     const isAndroidWebView =
@@ -2041,12 +2128,21 @@ export const confirmPhoneOtp = async (confirmation: any, code: string) => {
     if (!fbUser) {
       return { success: false, error: 'OTP verify nahi ho saka.' };
     }
-    const appUser = toAppUser(fbUser);
+    let isPhoneNew = false;
+    try {
+      isPhoneNew = Boolean(getAdditionalUserInfo(result)?.isNewUser || isFirstFirebaseSignIn(fbUser));
+    } catch {
+      isPhoneNew = isFirstFirebaseSignIn(fbUser);
+    }
+    if (isPhoneNew) {
+      markFreshSignupUid(fbUser.uid);
+    }
+    const appUser = toAppUser(fbUser, isPhoneNew);
     currentUser = appUser;
     persistSessionSnapshot(appUser);
     notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
-    return { success: true, user: appUser };
+    return { success: true, user: appUser, isNewUser: isPhoneNew };
   } catch (err: any) {
     console.warn('[Firebase Auth] confirmPhoneOtp error:', err);
     return {
@@ -2096,9 +2192,12 @@ export const deleteCurrentUserAccount = async (): Promise<{
         localStorage.removeItem(`@masti_profile_${uid}`);
         localStorage.removeItem(`@masti_profile_core_${uid}`);
         localStorage.removeItem(`@masti_profile_dp_${uid}`);
+        localStorage.removeItem(`${FRESH_SIGNUP_UID_PREFIX}${uid}`);
+        localStorage.removeItem(`@masti_welcome_notif_sent_${uid}`);
       }
       if (email) {
         localStorage.removeItem(`@masti_uid_map_${email}`);
+        localStorage.removeItem(`@masti_welcome_notif_sent_${email}`);
       }
     } catch {}
 

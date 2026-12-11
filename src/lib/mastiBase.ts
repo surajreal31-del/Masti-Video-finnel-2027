@@ -2331,6 +2331,7 @@ const extractCommentAuthorKeys = (c: any): string[] => {
 };
 
 const COMMENT_META_STORAGE_KEY = '@masti_comment_meta_v1';
+const COMMENT_LIKES_STORAGE_KEY = '@masti_comment_likes_v1';
 const COMMENTS_AUTHORITATIVE_STORAGE_KEY = '@masti_comments_auth_v1';
 
 interface LocalCommentMetaEntry {
@@ -2340,7 +2341,210 @@ interface LocalCommentMetaEntry {
   pin?: { commentId: string; authorKey?: string; textKey?: string; pinnedAt: number; pinnedBy?: string } | null;
 }
 
+interface LocalCommentLikeEntry {
+  commentId: string;
+  liked: boolean;
+  likesCount?: number;
+  authorKey?: string;
+  textKey?: string;
+  synced?: boolean;
+  updatedAt: number;
+}
+
 const normCommentText = (v: unknown): string => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+
+const normalizeCommentLikeViewerKey = (raw: unknown): string => {
+  const clean = String(raw ?? '').trim().replace(/^@+/, '').toLowerCase();
+  if (!clean || clean === 'usr_anonymous' || clean === 'anonymous') return '';
+  return clean;
+};
+
+const resolveActiveCommentViewerKeys = (explicitViewerId?: string): string[] => {
+  const explicitKey = normalizeCommentLikeViewerKey(explicitViewerId);
+  const activeKeys = new Set<string>();
+  const addActive = (val: unknown) => {
+    const k = normalizeCommentLikeViewerKey(val);
+    if (k) activeKeys.add(k);
+  };
+  if (activeMastiUserContext) {
+    addActive(activeMastiUserContext.mastiBaseUserId);
+    addActive(activeMastiUserContext.userId);
+    addActive(activeMastiUserContext.email);
+    addActive(activeMastiUserContext.uid);
+  }
+  const activeHeaders = getActiveMastiUserHeaders();
+  addActive(activeHeaders['x-user-id']);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const rawCur = localStorage.getItem('@masti_current_user');
+      if (rawCur) {
+        const cur = JSON.parse(rawCur);
+        if (cur && typeof cur === 'object') {
+          addActive(cur.mastiBaseUserId);
+          addActive(cur.email);
+          addActive(cur.uid);
+          addActive(cur.userId);
+        }
+      }
+    } catch {}
+  }
+  if (explicitKey) {
+    if (activeKeys.has(explicitKey)) {
+      return Array.from(new Set([explicitKey, ...activeKeys]));
+    }
+    return [explicitKey];
+  }
+  return activeKeys.size > 0 ? Array.from(activeKeys) : ['guest'];
+};
+
+const readAllLocalCommentLikes = (): Record<string, Record<string, LocalCommentLikeEntry>> => {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(COMMENT_LIKES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+const writeAllLocalCommentLikes = (all: Record<string, Record<string, LocalCommentLikeEntry>>) => {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(COMMENT_LIKES_STORAGE_KEY, JSON.stringify(all));
+  } catch {}
+};
+
+const buildCommentLikeSigKeys = (commentText?: string, authorKeys?: string[]): string[] => {
+  const textKey = normCommentText(commentText);
+  if (!textKey) return [];
+  const cleanAuthors = Array.from(
+    new Set(
+      (authorKeys || [])
+        .map((a) => String(a || '').trim().replace(/^@+/, '').toLowerCase())
+        .filter(Boolean),
+    ),
+  );
+  if (cleanAuthors.length === 0) return [`sig::${textKey}`];
+  return cleanAuthors.map((ak) => `sig:${ak}::${textKey}`);
+};
+
+export const saveLocalCommentLikeState = (params: {
+  mediaId: string;
+  commentId: string;
+  liked: boolean;
+  likesCount?: number;
+  viewerId?: string;
+  commentText?: string;
+  authorKeys?: string[];
+  synced?: boolean;
+  updatedAt?: number;
+}) => {
+  const cleanMediaId = String(params.mediaId || '').trim().replace(/^db-/, '');
+  const cleanCommentId = String(params.commentId || '').trim();
+  if (!cleanMediaId || (!cleanCommentId && !params.commentText)) return;
+  const viewerKeys = resolveActiveCommentViewerKeys(params.viewerId);
+  const all = readAllLocalCommentLikes();
+  const textKey = normCommentText(params.commentText);
+  const sigKeys = buildCommentLikeSigKeys(params.commentText, params.authorKeys);
+  const entry: LocalCommentLikeEntry = {
+    commentId: cleanCommentId,
+    liked: Boolean(params.liked),
+    ...(typeof params.likesCount === 'number' && Number.isFinite(params.likesCount)
+      ? { likesCount: Math.max(0, Math.floor(params.likesCount)) }
+      : {}),
+    ...(params.authorKeys?.[0] ? { authorKey: String(params.authorKeys[0]).trim().replace(/^@+/, '').toLowerCase() } : {}),
+    ...(textKey ? { textKey } : {}),
+    synced: Boolean(params.synced),
+    updatedAt: Number(params.updatedAt) || Date.now(),
+  };
+  for (const vk of viewerKeys) {
+    const bucketKey = `${vk}::${cleanMediaId}`;
+    const bucket = all[bucketKey] && typeof all[bucketKey] === 'object' ? { ...all[bucketKey] } : {};
+    if (cleanCommentId) {
+      bucket[`id:${cleanCommentId}`] = entry;
+    }
+    for (const sk of sigKeys) {
+      bucket[sk] = entry;
+    }
+    all[bucketKey] = bucket;
+  }
+  writeAllLocalCommentLikes(all);
+};
+
+export const migrateLocalCommentLikeId = (params: {
+  mediaId: string;
+  oldCommentId: string;
+  newCommentId: string;
+  viewerId?: string;
+  commentText?: string;
+  authorKeys?: string[];
+}) => {
+  const cleanMediaId = String(params.mediaId || '').trim().replace(/^db-/, '');
+  const oldId = String(params.oldCommentId || '').trim();
+  const newId = String(params.newCommentId || '').trim();
+  if (!cleanMediaId || !oldId || !newId || oldId === newId) return null;
+  const viewerKeys = resolveActiveCommentViewerKeys(params.viewerId);
+  const all = readAllLocalCommentLikes();
+  const sigKeys = buildCommentLikeSigKeys(params.commentText, params.authorKeys);
+  let migrated: LocalCommentLikeEntry | null = null;
+  for (const vk of viewerKeys) {
+    const bucketKey = `${vk}::${cleanMediaId}`;
+    const bucket = all[bucketKey];
+    if (!bucket || typeof bucket !== 'object') continue;
+    const hit =
+      bucket[`id:${oldId}`] ||
+      sigKeys.map((sk) => bucket[sk]).find(Boolean) ||
+      null;
+    if (hit) {
+      const updatedEntry: LocalCommentLikeEntry = {
+        ...hit,
+        commentId: newId,
+        synced: false,
+      };
+      bucket[`id:${newId}`] = updatedEntry;
+      for (const sk of sigKeys) {
+        bucket[sk] = updatedEntry;
+      }
+      migrated = updatedEntry;
+    }
+  }
+  if (migrated) {
+    writeAllLocalCommentLikes(all);
+  }
+  return migrated;
+};
+
+const findLocalCommentLikeEntry = (
+  allLikes: Record<string, Record<string, LocalCommentLikeEntry>>,
+  viewerKeys: string[],
+  cleanMediaId: string,
+  commentId: string,
+  commentText: string,
+  authorKeys: string[],
+): LocalCommentLikeEntry | null => {
+  if (!cleanMediaId) return null;
+  const sigKeys = buildCommentLikeSigKeys(commentText, authorKeys);
+  let best: LocalCommentLikeEntry | null = null;
+  for (const vk of viewerKeys) {
+    const bucket = allLikes[`${vk}::${cleanMediaId}`];
+    if (!bucket || typeof bucket !== 'object') continue;
+    const candidates: LocalCommentLikeEntry[] = [];
+    if (commentId && bucket[`id:${commentId}`]) {
+      candidates.push(bucket[`id:${commentId}`]);
+    }
+    for (const sk of sigKeys) {
+      if (bucket[sk]) candidates.push(bucket[sk]);
+    }
+    for (const cand of candidates) {
+      if (!best || (Number(cand.updatedAt) || 0) > (Number(best.updatedAt) || 0)) {
+        best = cand;
+      }
+    }
+  }
+  return best;
+};
 
 const getLocalAuthoritativeCommentVideosSet = (): Set<string> => {
   try {
@@ -2441,7 +2645,11 @@ export const sortCommentsWithPinnedFirst = (list: any[]): any[] => {
   });
 };
 
-export const filterOutDeletedCommentsForVideo = (videoId: string, list: any[]): any[] => {
+export const filterOutDeletedCommentsForVideo = (
+  videoId: string,
+  list: any[],
+  viewerId?: string,
+): any[] => {
   if (!Array.isArray(list)) return [];
   const cleanId = String(videoId || '').trim().replace(/^db-/, '');
   if (!cleanId) return list;
@@ -2450,13 +2658,17 @@ export const filterOutDeletedCommentsForVideo = (videoId: string, list: any[]): 
   const delSigs = meta.deletedSigs;
   const edits = meta.edits;
   const pinEntry = meta.pin;
+  const allLikes = readAllLocalCommentLikes();
+  const viewerKeys = resolveActiveCommentViewerKeys(viewerId);
+  const nowMs = Date.now();
 
   const filtered: any[] = [];
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
-    const cid = String(item.id || '').trim();
+    const cid = String(item.id ?? item._id ?? item.commentId ?? '').trim();
     if (cid && delIdSet.has(cid)) continue;
-    const itemTextKey = normCommentText(item.comment || item.text || item.message || '');
+    const itemTextRaw = String(item.comment || item.text || item.message || '').trim();
+    const itemTextKey = normCommentText(itemTextRaw);
     const itemAuthors = extractCommentAuthorKeys(item);
     const matchesDeletedSig =
       Boolean(itemTextKey) &&
@@ -2470,7 +2682,7 @@ export const filterOutDeletedCommentsForVideo = (videoId: string, list: any[]): 
       });
     if (matchesDeletedSig) continue;
 
-    let updated = { ...item };
+    let updated = { ...item, ...(cid && !item.id ? { id: cid } : {}) };
     for (const edit of edits) {
       const idMatch = cid && edit.commentId === cid;
       const sigMatch =
@@ -2509,6 +2721,58 @@ export const filterOutDeletedCommentsForVideo = (videoId: string, list: any[]): 
     } else if (pinEntry === null && updated.isPinned) {
       updated = { ...updated, isPinned: false, pinnedAt: undefined, pinnedBy: undefined };
     }
+
+    const baseIsLiked =
+      typeof updated.isLiked === 'boolean'
+        ? updated.isLiked
+        : typeof updated.likedByMe === 'boolean'
+          ? updated.likedByMe
+          : typeof updated.liked === 'boolean'
+            ? updated.liked
+            : false;
+    const baseLikes = Math.max(
+      0,
+      Math.floor(Number(updated.likesCount ?? updated.likes ?? 0) || 0),
+    );
+    const localLike = findLocalCommentLikeEntry(
+      allLikes,
+      viewerKeys,
+      cleanId,
+      cid,
+      String(updated.comment || updated.text || itemTextRaw || ''),
+      itemAuthors,
+    );
+
+    let resolvedIsLiked = baseIsLiked;
+    let resolvedLikes = baseLikes;
+    if (localLike) {
+      const isFreshOrLocalOnly =
+        !localLike.synced ||
+        cid.startsWith('c_') ||
+        cleanId.startsWith('ad_') ||
+        nowMs - (Number(localLike.updatedAt) || 0) < 30000;
+      if (baseIsLiked === localLike.liked) {
+        resolvedIsLiked = localLike.liked;
+        resolvedLikes = localLike.liked
+          ? Math.max(baseLikes, localLike.likesCount ?? 1, 1)
+          : baseLikes;
+      } else if (isFreshOrLocalOnly) {
+        resolvedIsLiked = localLike.liked;
+        if (localLike.liked) {
+          resolvedLikes = Math.max(baseLikes + 1, localLike.likesCount ?? 1, 1);
+        } else {
+          resolvedLikes = Math.max(0, baseLikes - 1);
+        }
+      }
+    }
+
+    updated = {
+      ...updated,
+      isLiked: resolvedIsLiked,
+      likedByMe: resolvedIsLiked,
+      likes: resolvedLikes,
+      likesCount: resolvedLikes,
+    };
 
     filtered.push(updated);
   }
@@ -2558,6 +2822,24 @@ export const deduplicateComments = (list: any[]): any[] => {
     const editedAt = incomingEditedMs >= existingEditedMs
       ? (incoming?.editedAt || existing?.editedAt)
       : (existing?.editedAt || incoming?.editedAt);
+    const existingLikeTs = Number(existing?.likeUpdatedAt || 0) || 0;
+    const incomingLikeTs = Number(incoming?.likeUpdatedAt || 0) || 0;
+    const existingLiked = Boolean(existing?.isLiked ?? existing?.likedByMe ?? existing?.liked);
+    const incomingLiked = Boolean(incoming?.isLiked ?? incoming?.likedByMe ?? incoming?.liked);
+    const mergedLiked =
+      incomingLikeTs > existingLikeTs
+        ? incomingLiked
+        : existingLikeTs > incomingLikeTs
+          ? existingLiked
+          : Boolean(existingLiked || incomingLiked);
+    const existingLikes = Math.max(0, Math.floor(Number(existing?.likesCount ?? existing?.likes ?? 0) || 0));
+    const incomingLikes = Math.max(0, Math.floor(Number(incoming?.likesCount ?? incoming?.likes ?? 0) || 0));
+    const mergedLikes =
+      incomingLikeTs > existingLikeTs
+        ? incomingLikes
+        : existingLikeTs > incomingLikeTs
+          ? existingLikes
+          : Math.max(existingLikes, incomingLikes, mergedLiked ? 1 : 0);
     return {
       ...incoming,
       ...existing,
@@ -2574,6 +2856,10 @@ export const deduplicateComments = (list: any[]): any[] => {
         : {}),
       ...(mergedText ? { comment: mergedText, text: mergedText } : {}),
       isVerified: Boolean(existing?.isVerified || incoming?.isVerified),
+      isLiked: mergedLiked,
+      likedByMe: mergedLiked,
+      likes: mergedLikes,
+      likesCount: mergedLikes,
       ...(isPinned ? { isPinned: true, pinnedAt, pinnedBy: existing?.pinnedBy || incoming?.pinnedBy } : {}),
       ...(isEdited ? { isEdited: true, ...(editedAt ? { editedAt } : {}) } : {}),
     };
@@ -2623,19 +2909,28 @@ export const deduplicateComments = (list: any[]): any[] => {
   return sortCommentsWithPinnedFirst(result);
 };
 
-export const getMastiBaseComments = async (videoId: string) => {
+export const getMastiBaseComments = async (videoId: string, viewerId?: string) => {
   const cleanId = String(videoId || '').replace(/^db-/, '');
   if (!cleanId) return [];
+
+  const activeViewerId =
+    String(viewerId || '').trim() ||
+    String(getActiveMastiUserHeaders()['x-user-id'] || '').trim();
 
   let candidateComments: any[] = [];
   let fetchedFromUpstream = false;
 
-  // Fetch directly from MastiBase API via mastiFetch
+  // Fetch directly from MastiBase API via mastiFetch (include userId for per-viewer isLiked)
   try {
-    const res = await mastiFetch(mastiEndpoints.social.comments(cleanId), {
+    const baseCommentsUrl = mastiEndpoints.social.comments(cleanId);
+    const commentsUrl = activeViewerId
+      ? `${baseCommentsUrl}?userId=${encodeURIComponent(activeViewerId)}`
+      : baseCommentsUrl;
+    const res = await mastiFetch(commentsUrl, {
       method: 'GET',
       omitContentType: true,
       cache: 'no-store',
+      ...(activeViewerId ? { extraHeaders: { 'x-user-id': activeViewerId } } : {}),
     });
     if (res.ok) {
       const data = await res.json().catch(() => null);
@@ -2728,8 +3023,21 @@ export const getMastiBaseComments = async (videoId: string) => {
     const cName = isAdminComment ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : canonComment.displayName;
     const cHandle = isAdminComment ? MASTER_CREATOR_ADMIN_HANDLE : canonComment.handle;
     const cText = String(comment?.comment || comment?.text || comment?.message || '').trim();
+    const rawIsLiked =
+      typeof comment?.isLiked === 'boolean'
+        ? comment.isLiked
+        : typeof comment?.likedByMe === 'boolean'
+          ? comment.likedByMe
+          : typeof comment?.liked === 'boolean'
+            ? comment.liked
+            : false;
+    const rawLikesCount = Math.max(
+      0,
+      Math.floor(Number(comment?.likesCount ?? comment?.likes ?? 0) || 0),
+    );
     return {
       ...comment,
+      id: String(comment?.id ?? comment?._id ?? comment?.commentId ?? '').trim() || comment?.id,
       name: cName,
       userId: cHandle,
       user: cHandle,
@@ -2742,6 +3050,10 @@ export const getMastiBaseComments = async (videoId: string) => {
       avatarUrl: cleanAvatar,
       comment: cText,
       text: cText,
+      likes: rawLikesCount,
+      likesCount: rawLikesCount,
+      isLiked: rawIsLiked,
+      likedByMe: rawIsLiked,
       time: formatCommentTime(comment?.time || comment?.createdAt),
       isVerified: isAdminComment
         ? true
@@ -2751,13 +3063,175 @@ export const getMastiBaseComments = async (videoId: string) => {
     };
   });
 
-  const deduplicated = filterOutDeletedCommentsForVideo(cleanId, mapped);
+  const deduplicated = filterOutDeletedCommentsForVideo(cleanId, mapped, activeViewerId);
   try {
     localStorage.setItem(`@masti_comments_${cleanId}`, JSON.stringify(deduplicated));
     markLocalCommentsAuthoritative(cleanId);
     patchCachedMastiBaseFeedSocial(cleanId, { comments: deduplicated.length });
   } catch {}
   return deduplicated;
+};
+
+export const likeMastiBaseComment = async (params: {
+  mediaId: string;
+  commentId: string;
+  userId?: string;
+  userName?: string;
+  userAvatar?: string;
+  like?: boolean;
+  likesCount?: number;
+  commentText?: string;
+  authorKeys?: string[];
+}) => {
+  const cleanMediaId = String(params.mediaId || '').trim().replace(/^db-/, '');
+  const commentId = String(params.commentId || '').trim();
+  const activeHeaders = getActiveMastiUserHeaders();
+  const rawUserId = String(params.userId || activeHeaders['x-user-id'] || '').trim();
+  const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
+  const userName = String(params.userName || activeHeaders['x-user-name'] || '').trim();
+  const targetLiked = typeof params.like === 'boolean' ? params.like : true;
+  const fallbackLikes = Math.max(
+    targetLiked ? 1 : 0,
+    Math.floor(Number(params.likesCount ?? (targetLiked ? 1 : 0)) || 0),
+  );
+
+  if (!cleanMediaId || !commentId) {
+    return {
+      success: false,
+      mediaId: cleanMediaId,
+      commentId,
+      isLiked: targetLiked,
+      likesCount: fallbackLikes,
+      fromFallback: true,
+    };
+  }
+
+  const nowTs = Date.now();
+  saveLocalCommentLikeState({
+    mediaId: cleanMediaId,
+    commentId,
+    liked: targetLiked,
+    likesCount: fallbackLikes,
+    viewerId: userId,
+    commentText: params.commentText,
+    authorKeys: params.authorKeys,
+    synced: false,
+    updatedAt: nowTs,
+  });
+
+  const patchCachedCommentList = (likedVal: boolean, countVal: number, ts: number) => {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem(`@masti_comments_${cleanMediaId}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const textKey = normCommentText(params.commentText);
+      const next = parsed.map((c: any) => {
+        const cid = String(c?.id ?? c?._id ?? c?.commentId ?? '').trim();
+        const sigMatch =
+          !cid &&
+          textKey &&
+          normCommentText(c?.comment || c?.text) === textKey;
+        if (cid !== commentId && !sigMatch) return c;
+        return {
+          ...c,
+          isLiked: likedVal,
+          likedByMe: likedVal,
+          likes: countVal,
+          likesCount: countVal,
+          likeUpdatedAt: ts,
+        };
+      });
+      localStorage.setItem(`@masti_comments_${cleanMediaId}`, JSON.stringify(next));
+      markLocalCommentsAuthoritative(cleanMediaId);
+    } catch {}
+  };
+
+  patchCachedCommentList(targetLiked, fallbackLikes, nowTs);
+
+  // Optimistic local IDs (c_...) and sponsored ads stay persisted locally until server ID exists
+  if (!userId || commentId.startsWith('c_') || cleanMediaId.startsWith('ad_')) {
+    return {
+      success: true,
+      mediaId: cleanMediaId,
+      commentId,
+      isLiked: targetLiked,
+      likesCount: fallbackLikes,
+      fromFallback: true,
+    };
+  }
+
+  try {
+    const sendLikeRequest = async () =>
+      mastiFetch(mastiEndpoints.social.commentLike(commentId), {
+        method: 'POST',
+        extraHeaders: {
+          'x-user-id': userId,
+          ...(userName ? { 'x-user-name': userName } : {}),
+        },
+        body: JSON.stringify({
+          mediaId: cleanMediaId,
+          commentId,
+          userId,
+          ...(userName ? { userName } : {}),
+          ...(params.userAvatar ? { userAvatar: params.userAvatar } : {}),
+          like: targetLiked,
+        }),
+      });
+
+    let res = await sendLikeRequest();
+    let data = await res.json().catch(() => null);
+    if (res.ok && data && data.success !== false) {
+      let normalized = normalizeMastiBaseActionResponse(data);
+      if (typeof normalized.isLiked === 'boolean' && normalized.isLiked !== targetLiked) {
+        res = await sendLikeRequest();
+        data = await res.json().catch(() => null);
+        if (res.ok && data && data.success !== false) {
+          normalized = normalizeMastiBaseActionResponse(data);
+        }
+      }
+      const confirmedLiked =
+        typeof normalized.isLiked === 'boolean' ? normalized.isLiked : targetLiked;
+      const rawCount = Number(normalized.likesCount);
+      const confirmedCount = Number.isFinite(rawCount)
+        ? Math.max(confirmedLiked ? 1 : 0, Math.floor(rawCount))
+        : fallbackLikes;
+      const confirmedTs = Date.now();
+      saveLocalCommentLikeState({
+        mediaId: cleanMediaId,
+        commentId,
+        liked: confirmedLiked,
+        likesCount: confirmedCount,
+        viewerId: userId,
+        commentText: params.commentText,
+        authorKeys: params.authorKeys,
+        synced: true,
+        updatedAt: confirmedTs,
+      });
+      patchCachedCommentList(confirmedLiked, confirmedCount, confirmedTs);
+      return {
+        ...normalized,
+        success: true,
+        mediaId: cleanMediaId,
+        commentId,
+        isLiked: confirmedLiked,
+        likesCount: confirmedCount,
+        fromFallback: false,
+      };
+    }
+  } catch (err) {
+    console.warn('[MastiBase API] Comment like sync failed:', err);
+  }
+
+  return {
+    success: true,
+    mediaId: cleanMediaId,
+    commentId,
+    isLiked: targetLiked,
+    likesCount: fallbackLikes,
+    fromFallback: true,
+  };
 };
 
 export const getUserSocialCache = (userId: string) => {
@@ -4868,6 +5342,9 @@ export const isPlaceholderActorValue = (val: unknown): boolean => {
 };
 
 const SYSTEM_ADMIN_NOTIF_TYPES = new Set([
+  'system',
+  'welcome',
+  'admin_welcome',
   'verification',
   'verify',
   'monetization',
@@ -4892,7 +5369,31 @@ const SYSTEM_ADMIN_NOTIF_TYPES = new Set([
   'support_ticket_replied',
   'support_admin_reply',
   'admin_message',
+  'challenge_active',
+  'challenge_eligible',
+  'challenge_credited',
 ]);
+
+const resolveSemanticMastiBaseNotifType = (raw: any, normalizedType: string): string => {
+  if (normalizedType !== 'system') return normalizedType;
+  const text = `${String(raw?.title || '')} ${String(raw?.message || '')}`.toLowerCase();
+  if (/welcome\s+to\s+masti\s+video|account\s+masti\s+video\s+official\s+par\s+successfully\s+ban\s+gaya/i.test(text)) {
+    return 'welcome';
+  }
+  if (/blue\s*tick|verified\s*badge|account\s+verified/i.test(text)) {
+    return 'verification';
+  }
+  if (/monetiz/i.test(text)) {
+    return 'monetization';
+  }
+  if (/payout\s+rejected|payment\s+details\s+verify/i.test(text)) {
+    return 'payout_rejected';
+  }
+  if (/payment\s+successful|payout\b.*\bapprov/i.test(text)) {
+    return 'payout_approved';
+  }
+  return 'system';
+};
 
 export const extractActorNameFromNotificationText = (text: unknown): string => {
   const s = String(text ?? '').trim();
@@ -5141,6 +5642,7 @@ const extractMbNotifRecipients = (rawItem: any): string[] => {
   const rawTokens = [
     rawItem.recipientId,
     rawItem.videoOwnerId,
+    rawItem.userId,
     ...(Array.isArray(rawItem.recipientAliases) ? rawItem.recipientAliases : []),
   ]
     .map(normalizeMbNotifKey)
@@ -5394,7 +5896,39 @@ export const preserveMastiBaseNotificationsLocally = (
   if (typeof localStorage === 'undefined' || !Array.isArray(ownerAliases) || !Array.isArray(items)) return;
   const dismissedIds = getLocalDismissedNotificationIds();
   const dismissedSigs = getLocalDismissedNotificationSignatures();
-  const safeItems = items.filter((item) => item && !isMastiBaseNotificationDismissed(item, dismissedIds, dismissedSigs));
+  const normOwnerSet = new Set(
+    [...ownerAliases, ...getCachedMastiBaseAliases(ownerAliases)]
+      .map(normalizeMbNotifKey)
+      .filter((k) => Boolean(k) && !isPlaceholderActorValue(k)),
+  );
+  if (normOwnerSet.size === 0) return;
+
+  const doesItemTargetOwner = (it: any): boolean => {
+    if (!it || typeof it !== 'object') return false;
+    const rawType = String(it.type || it.notificationType || '').trim().toLowerCase();
+    const recTokens = [
+      it.recipientId,
+      it.videoOwnerId,
+      it.userId,
+      ...(Array.isArray(it.recipientAliases) ? it.recipientAliases : []),
+    ]
+      .map(normalizeMbNotifKey)
+      .filter((k) => Boolean(k) && k !== 'all' && !isPlaceholderActorValue(k));
+    if (recTokens.length === 0) return false;
+    if (!recTokens.some((r) => normOwnerSet.has(r))) return false;
+    if (SOCIAL_MB_NOTIF_TYPES.has(rawType)) {
+      const actorTokens = extractMbNotifActors(it);
+      if (actorTokens.some((a) => normOwnerSet.has(a))) return false;
+    }
+    return true;
+  };
+
+  const safeItems = items.filter(
+    (item) =>
+      item &&
+      !isMastiBaseNotificationDismissed(item, dismissedIds, dismissedSigs) &&
+      doesItemTargetOwner(item),
+  );
   if (safeItems.length === 0) return;
   ownerAliases.forEach((alias) => {
     const clean = normalizeMbNotifKey(alias);
@@ -5405,7 +5939,13 @@ export const preserveMastiBaseNotificationsLocally = (
       const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
       const mergedMap = new Map<string, any>();
       (Array.isArray(existing) ? existing : []).forEach((it) => {
-        if (!it || isMastiBaseNotificationDismissed(it, dismissedIds, dismissedSigs)) return;
+        if (
+          !it ||
+          isMastiBaseNotificationDismissed(it, dismissedIds, dismissedSigs) ||
+          !doesItemTargetOwner(it)
+        ) {
+          return;
+        }
         const id = String(it.notificationId || it.id || '').trim().replace(/^fs_/, '');
         if (id) mergedMap.set(id, { ...it, id, notificationId: id });
       });
@@ -5421,7 +5961,13 @@ export const preserveMastiBaseNotificationsLocally = (
 export const getMastiBaseNotifications = async (ownerId?: string) => {
   const rawQueryId = String(ownerId || '').trim().replace(/^@+/, '');
   const cleanId = rawQueryId.toLowerCase();
-  if (!cleanId) return [];
+  if (!cleanId || isPlaceholderActorValue(cleanId)) return [];
+
+  const validQueryOwnerSet = new Set(
+    [cleanId, ...getCachedMastiBaseAliases([cleanId])]
+      .map(normalizeMbNotifKey)
+      .filter((k) => Boolean(k) && !isPlaceholderActorValue(k)),
+  );
 
   const list: any[] = [];
   const seenIds = new Set<string>();
@@ -5431,20 +5977,52 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
 
   const normalizeKey = (v: any) => String(v || '').trim().toLowerCase().replace(/^@+/, '');
 
-  const upsertItem = (raw: any) => {
+  const upsertItem = (raw: any, fromTrustedRemoteQuery = false) => {
     if (!raw || typeof raw !== 'object') return;
-    const rawType = String(raw.type || '').trim().toLowerCase();
+    const rawType = String(raw.type || raw.notificationType || '').trim().toLowerCase();
     // Direct chat notifications belong in the chat conversations list, not activity rows
     if (rawType === 'chat' || rawType === 'direct_chat_message') return;
 
-    const normalizedType = rawType === 'bookmark' ? 'save' : (rawType || 'activity');
+    const rawNormType = rawType === 'bookmark' ? 'save' : (rawType || 'activity');
+    const normalizedType = resolveSemanticMastiBaseNotifType(raw, rawNormType);
     const actorMeta = resolveNotificationActorMeta(raw);
 
     // Strict real-user check: drop usr_anonymous / Masti User / Someone / A Fan / unattributed fake rows
     if (!actorMeta.actorId && !actorMeta.actorName && !actorMeta.actorHandle) return;
+
+    // Validate recipient strictly so foreign rows are never absorbed into another user's feed
+    const explicitRecCandidates = [
+      raw.recipientId,
+      raw.videoOwnerId,
+      raw.userId,
+      ...(Array.isArray(raw.recipientAliases) ? raw.recipientAliases : []),
+    ]
+      .map(normalizeKey)
+      .filter((k) => Boolean(k) && k !== 'all' && !isPlaceholderActorValue(k));
+
+    if (fromTrustedRemoteQuery) {
+      if (
+        explicitRecCandidates.length > 0 &&
+        !explicitRecCandidates.some((k) => validQueryOwnerSet.has(k))
+      ) {
+        return;
+      }
+    } else {
+      if (
+        explicitRecCandidates.length === 0 ||
+        !explicitRecCandidates.some((k) => validQueryOwnerSet.has(k))
+      ) {
+        return;
+      }
+    }
+
+    // Only suppress actor===owner self-actions for social interactions, never for Admin/System notices
+    const isSocialType = SOCIAL_MB_NOTIF_TYPES.has(normalizedType);
     if (
-      actorMeta.senderAliases.includes(cleanId) ||
-      (actorMeta.actorId && normalizeKey(actorMeta.actorId) === cleanId)
+      isSocialType &&
+      (actorMeta.senderAliases.includes(cleanId) ||
+        actorMeta.senderAliases.some((s) => validQueryOwnerSet.has(s)) ||
+        (actorMeta.actorId && validQueryOwnerSet.has(normalizeKey(actorMeta.actorId))))
     ) {
       return;
     }
@@ -5467,7 +6045,7 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
           normalizeKey(raw.userId),
           normalizeKey(raw.videoOwnerId),
           ...(Array.isArray(raw.recipientAliases) ? raw.recipientAliases.map(normalizeKey) : []),
-        ].filter(Boolean),
+        ].filter((k) => Boolean(k) && !isPlaceholderActorValue(k)),
       ),
     );
     const senderAliases = actorMeta.senderAliases;
@@ -5525,7 +6103,7 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
 
   // 1. Fetch live notifications from MastiBase Cloud API (fast timeout so Inbox stays snappy)
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), 2200) : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
   try {
     const res = await fetch(`${API_BASE}/api/v1/social/notifications/${encodeURIComponent(rawQueryId)}`, {
       headers: apiHeaders({ 'x-user-id': rawQueryId }),
@@ -5540,7 +6118,7 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
           : Array.isArray(data?.data?.notifications)
             ? data.data.notifications
             : [];
-      remoteList.forEach(upsertItem);
+      remoteList.forEach((item: any) => upsertItem(item, true));
     }
   } catch (err) {
     console.warn('[MastiBase API] Could not fetch remote notifications:', err);
@@ -5548,20 +6126,47 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
     if (timeoutId) clearTimeout(timeoutId);
   }
 
-  // 2. Merge with localStorage per-user cache (and strip fake/dismissed cached rows)
+  // 2. Merge with localStorage per-user cache (and strip fake/dismissed/foreign cached rows)
   try {
     const userKey = `@masti_notifs_${cleanId}`;
     const rawUser = localStorage.getItem(userKey);
     if (rawUser) {
       const userNotifs = JSON.parse(rawUser);
       if (Array.isArray(userNotifs)) {
-        const cleanedCached = userNotifs.filter(
-          (item) => item && !isMastiBaseNotificationDismissed(item, localDismissedIds, localDismissedSigs),
-        );
+        const cleanedCached = userNotifs.filter((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const rawItemType = String(item.type || item.notificationType || '').trim().toLowerCase();
+          if (rawItemType === 'chat' || rawItemType === 'direct_chat_message') return false;
+          if (isMastiBaseNotificationDismissed(item, localDismissedIds, localDismissedSigs)) return false;
+          const recs = [
+            item.recipientId,
+            item.videoOwnerId,
+            item.userId,
+            ...(Array.isArray(item.recipientAliases) ? item.recipientAliases : []),
+          ]
+            .map(normalizeKey)
+            .filter((k) => Boolean(k) && k !== 'all' && !isPlaceholderActorValue(k));
+          if (recs.length === 0 || !recs.some((k) => validQueryOwnerSet.has(k))) return false;
+          const cachedMeta = resolveNotificationActorMeta(item);
+          if (!cachedMeta.actorId && !cachedMeta.actorName && !cachedMeta.actorHandle) return false;
+          const cachedSemType = resolveSemanticMastiBaseNotifType(
+            item,
+            rawItemType === 'bookmark' ? 'save' : (rawItemType || 'activity'),
+          );
+          if (
+            SOCIAL_MB_NOTIF_TYPES.has(cachedSemType) &&
+            (cachedMeta.senderAliases.includes(cleanId) ||
+              cachedMeta.senderAliases.some((s) => validQueryOwnerSet.has(s)) ||
+              (cachedMeta.actorId && validQueryOwnerSet.has(normalizeKey(cachedMeta.actorId))))
+          ) {
+            return false;
+          }
+          return true;
+        });
         if (cleanedCached.length !== userNotifs.length) {
           localStorage.setItem(userKey, JSON.stringify(cleanedCached));
         }
-        cleanedCached.forEach(upsertItem);
+        cleanedCached.forEach((item) => upsertItem(item, false));
       }
     }
   } catch {}
@@ -5596,6 +6201,8 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
     type: string;
     videoId: string;
     comment: string;
+    title: string;
+    message: string;
     actors: Set<string>;
     mergedIds: Set<string>;
   }> = [];
@@ -5607,11 +6214,16 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
     const cmt = semType === 'comment'
       ? String(item.comment || '').replace(/^["'“”]+|["'“”]+$/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
       : '';
+    const ttl = !SOCIAL_MB_NOTIF_TYPES.has(semType) ? String(item.title || '').trim().toLowerCase() : '';
+    const msg = !SOCIAL_MB_NOTIF_TYPES.has(semType) ? String(item.message || '').trim().toLowerCase() : '';
     const actors = expandActorSet(item);
     const itemId = String(item.notificationId || item.id || '').trim();
 
     const match = deduped.find((g) => {
       if (g.type !== semType) return false;
+      if (!SOCIAL_MB_NOTIF_TYPES.has(semType)) {
+        return g.title === ttl && g.message === msg;
+      }
       if (semType !== 'follow' && g.videoId !== vid) return false;
       if (semType === 'comment' && g.comment !== cmt) return false;
       return actors.some((a) => g.actors.has(a));
@@ -5623,6 +6235,8 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
         type: semType,
         videoId: vid,
         comment: cmt,
+        title: ttl,
+        message: msg,
         actors: new Set(actors),
         mergedIds: new Set(itemId ? [itemId] : []),
       });
@@ -5862,22 +6476,52 @@ export const deleteMastiBaseNotifications = async (
 export const createMastiBaseNotification = async (targetIdOrPayload: any, notificationArg?: any) => {
   const isObj = typeof targetIdOrPayload === 'object' && targetIdOrPayload !== null;
   const payload = isObj ? targetIdOrPayload : (notificationArg || {});
-  const targetId = String(isObj ? (payload.recipientId || payload.userId || payload.targetId) : targetIdOrPayload).trim();
+  const rawRecipientCandidates = [
+    isObj ? payload.recipientId : targetIdOrPayload,
+    payload.videoOwnerId,
+    ...(Array.isArray(payload.recipientAliases) ? payload.recipientAliases : []),
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  const targetId = String(rawRecipientCandidates[0] || '').trim();
   const cleanTarget = targetId.toLowerCase().replace(/^@+/, '');
 
-  const fromUserId = String(payload.senderId || payload.fromUserId || payload.userId || '@user').trim();
-  const cleanSender = fromUserId.toLowerCase().replace(/^@+/, '');
+  const rawSenderId = String(payload.senderId || payload.fromUserId || payload.actorId || '').trim();
+  const cleanSender = rawSenderId.toLowerCase().replace(/^@+/, '');
 
-  // 1. Never notify oneself
-  if (!cleanTarget || !cleanSender || cleanTarget === cleanSender) {
+  if (
+    !cleanTarget ||
+    !cleanSender ||
+    isPlaceholderActorValue(cleanTarget) ||
+    isPlaceholderActorValue(cleanSender)
+  ) {
+    return { success: true, skipped: true };
+  }
+
+  const notifType = String(payload.type || 'activity').trim().toLowerCase();
+  const isSocial = SOCIAL_MB_NOTIF_TYPES.has(notifType);
+  const normRecAliases = Array.from(
+    new Set(
+      rawRecipientCandidates
+        .map(normalizeMbNotifKey)
+        .filter((k) => Boolean(k) && k !== 'all' && !isPlaceholderActorValue(k)),
+    ),
+  );
+
+  // 1. Never notify oneself on social actions (allow Official Admin system notices)
+  if (
+    isSocial &&
+    (cleanTarget === cleanSender || normRecAliases.includes(cleanSender))
+  ) {
     return { success: true, skipped: true };
   }
 
   const notifId = payload.notificationId || payload.id || 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-  const fromUserName = payload.senderName || payload.fromUserName || payload.userName || fromUserId;
+  const fromUserName = payload.senderName || payload.fromUserName || payload.userName || rawSenderId;
   const fromProfilePic = payload.senderAvatar || payload.fromProfilePic || payload.profilePic || payload.avatar || '';
+  const finalRecipientAliases = normRecAliases.length > 0 ? normRecAliases : [cleanTarget];
 
-  const newNotif = {
+  const newNotif: Record<string, any> = {
     notificationId: notifId,
     id: notifId,
     type: payload.type || 'activity',
@@ -5892,29 +6536,72 @@ export const createMastiBaseNotification = async (targetIdOrPayload: any, notifi
     avatar: fromProfilePic,
     profilePic: fromProfilePic,
     videoId: payload.videoId ? String(payload.videoId) : '',
-    videoOwnerId: cleanTarget,
+    videoOwnerId: String(payload.videoOwnerId || cleanTarget).trim().toLowerCase().replace(/^@+/, ''),
     recipientId: cleanTarget,
-    recipientAliases: [cleanTarget],
+    recipientAliases: finalRecipientAliases,
     comment: payload.comment || '',
     isRead: false,
     read: false,
     createdAt: payload.createdAt || new Date().toISOString(),
   };
 
+  // Persist supported admin/system/monetization notifications on MastiBase backend
+  const shouldPersistOnServer =
+    SYSTEM_ADMIN_NOTIF_TYPES.has(notifType) && Boolean(newNotif.title || newNotif.message);
+  if (shouldPersistOnServer) {
+    try {
+      const resolvedAliases = await resolveMastiBaseOwnerAliases([
+        ...rawRecipientCandidates,
+        ...finalRecipientAliases,
+      ]).catch(() => finalRecipientAliases);
+      const serverRecipientId =
+        resolvedAliases.find((a) => a.startsWith('usr_') && a !== 'usr_anonymous') ||
+        resolvedAliases.find((a) => a.includes('@') && !/@(masti\.in|mastiapp\.io|phone\.firebase\.masti\.in)$/i.test(a)) ||
+        rawRecipientCandidates.find((a) => !isPlaceholderActorValue(a)) ||
+        cleanTarget;
+
+      const serverType = notifType === 'monetization' || notifType === 'monetize' ? 'monetization' : 'system';
+      if (serverRecipientId && !isPlaceholderActorValue(serverRecipientId)) {
+        const res = await fetch(`${API_BASE}/api/v1/social/notifications/create`, {
+          method: 'POST',
+          headers: apiHeaders({ 'x-user-id': serverRecipientId }),
+          body: JSON.stringify({
+            userId: serverRecipientId,
+            type: serverType,
+            title: String(newNotif.title || 'Masti Video Official'),
+            message: String(newNotif.message || newNotif.title || ''),
+          }),
+        });
+        const serverJson = await res.json().catch(() => null);
+        const createdServerId = String(serverJson?.data?.id || serverJson?.id || '').trim();
+        if (createdServerId) {
+          newNotif.notificationId = createdServerId;
+          newNotif.id = createdServerId;
+        }
+      }
+    } catch (err) {
+      console.warn('[MastiBase API] Could not persist notification to server:', err);
+    }
+  }
+
   try {
-    const cleanKey = `@masti_notifs_${cleanTarget}`;
-    const rawUser = localStorage.getItem(cleanKey);
-    const userNotifs: any[] = rawUser ? JSON.parse(rawUser) : [];
-    const isUserDuplicate = userNotifs.some((n: any) =>
-      n.type === newNotif.type &&
-      String(n.videoId || '') === String(newNotif.videoId || '') &&
-      String(n.senderId || n.fromUserId || '').toLowerCase().replace(/^@+/, '') === cleanSender &&
-      (newNotif.type !== 'comment' || n.comment === newNotif.comment) &&
-      (!n.isRead && !n.read)
-    );
-    if (!isUserDuplicate) {
-      userNotifs.unshift(newNotif);
-      localStorage.setItem(cleanKey, JSON.stringify(userNotifs.slice(0, 50)));
+    for (const aliasKey of finalRecipientAliases) {
+      if (!aliasKey || isPlaceholderActorValue(aliasKey)) continue;
+      const cleanKey = `@masti_notifs_${aliasKey}`;
+      const rawUser = localStorage.getItem(cleanKey);
+      const userNotifs: any[] = rawUser ? JSON.parse(rawUser) : [];
+      const isUserDuplicate = userNotifs.some((n: any) =>
+        n.type === newNotif.type &&
+        String(n.videoId || '') === String(newNotif.videoId || '') &&
+        String(n.senderId || n.fromUserId || '').toLowerCase().replace(/^@+/, '') === cleanSender &&
+        (newNotif.type !== 'comment' || n.comment === newNotif.comment) &&
+        (isSocial || (String(n.title || '') === String(newNotif.title || '') && String(n.message || '') === String(newNotif.message || ''))) &&
+        (!n.isRead && !n.read)
+      );
+      if (!isUserDuplicate) {
+        userNotifs.unshift(newNotif);
+        localStorage.setItem(cleanKey, JSON.stringify(userNotifs.slice(0, 50)));
+      }
     }
   } catch {}
 
@@ -5975,18 +6662,29 @@ export const saveMastiBaseUidMapping = (
       .map(normalizeMastiAliasKey)
       .find((k) => k.startsWith('usr_') && k !== 'usr_anonymous');
 
+    const isRealEmailAlias = (k: string) =>
+      k.includes('@') &&
+      !k.endsWith('@masti.in') &&
+      !k.endsWith('@mastiapp.io') &&
+      !k.endsWith('@phone.firebase.masti.in');
+
     const targetRealEmail = [resolvedProfile?.email, ...aliases]
       .map(normalizeMastiAliasKey)
-      .find(
-        (k) =>
-          k.includes('@') &&
-          !k.endsWith('@masti.in') &&
-          !k.endsWith('@mastiapp.io') &&
-          !k.endsWith('@phone.firebase.masti.in'),
-      );
+      .find(isRealEmailAlias);
 
-    const mergedSet = new Set<string>(allAliases);
-    allAliases.forEach((alias) => {
+    const sanitizedInputAliases = allAliases.filter((k) => {
+      if (canonicalMbId && k.startsWith('usr_') && k !== 'usr_anonymous' && k !== canonicalMbId) {
+        return false;
+      }
+      if (targetRealEmail && isRealEmailAlias(k) && k !== targetRealEmail) {
+        return false;
+      }
+      return true;
+    });
+    if (sanitizedInputAliases.length === 0) return;
+
+    const mergedSet = new Set<string>(sanitizedInputAliases);
+    sanitizedInputAliases.forEach((alias) => {
       try {
         const raw = localStorage.getItem(`${MASTI_ALIAS_MAP_PREFIX}${alias}`);
         if (raw) {
@@ -5994,14 +6692,7 @@ export const saveMastiBaseUidMapping = (
           if (Array.isArray(parsed)) {
             const parsedKeys = parsed.map(normalizeMastiAliasKey).filter(Boolean);
             const conflictEmail = targetRealEmail
-              ? parsedKeys.find(
-                  (k) =>
-                    k.includes('@') &&
-                    !k.endsWith('@masti.in') &&
-                    !k.endsWith('@mastiapp.io') &&
-                    !k.endsWith('@phone.firebase.masti.in') &&
-                    k !== targetRealEmail,
-                )
+              ? parsedKeys.find((k) => isRealEmailAlias(k) && k !== targetRealEmail)
               : undefined;
             const conflictUsrId = canonicalMbId
               ? parsedKeys.find(
@@ -6032,24 +6723,45 @@ export const getCachedMastiBaseAliases = (aliases: Array<string | null | undefin
   const result = new Set<string>();
   const seed = aliases
     .map(normalizeMastiAliasKey)
-    .filter((k) => Boolean(k) && !MASTI_PLACEHOLDER_ALIAS_SET.has(k));
+    .filter((k) => Boolean(k) && !MASTI_PLACEHOLDER_ALIAS_SET.has(k) && !isNonActorMastiRowId(k));
+
+  const isRealEmailKey = (k: string) =>
+    k.includes('@') &&
+    !k.endsWith('@masti.in') &&
+    !k.endsWith('@mastiapp.io') &&
+    !k.endsWith('@phone.firebase.masti.in');
+  const seedUsrIds = new Set(seed.filter((k) => k.startsWith('usr_') && k !== 'usr_anonymous'));
+  const seedRealEmails = new Set(seed.filter(isRealEmailKey));
 
   seed.forEach((k) => {
     result.add(k);
     try {
       if (typeof localStorage === 'undefined') return;
       const mappedUid = normalizeMastiAliasKey(localStorage.getItem(`${MASTI_UID_MAP_PREFIX}${k}`));
-      if (mappedUid && !MASTI_PLACEHOLDER_ALIAS_SET.has(mappedUid)) {
+      if (
+        mappedUid &&
+        !MASTI_PLACEHOLDER_ALIAS_SET.has(mappedUid) &&
+        !isNonActorMastiRowId(mappedUid) &&
+        (seedUsrIds.size === 0 || !mappedUid.startsWith('usr_') || seedUsrIds.has(mappedUid))
+      ) {
         result.add(mappedUid);
       }
       const rawGroup = localStorage.getItem(`${MASTI_ALIAS_MAP_PREFIX}${k}`);
       if (rawGroup) {
         const parsed = JSON.parse(rawGroup);
         if (Array.isArray(parsed)) {
-          parsed
+          const cleanGroup = parsed
             .map(normalizeMastiAliasKey)
-            .filter((x) => Boolean(x) && !MASTI_PLACEHOLDER_ALIAS_SET.has(x))
-            .forEach((x) => result.add(x));
+            .filter((x) => Boolean(x) && !MASTI_PLACEHOLDER_ALIAS_SET.has(x) && !isNonActorMastiRowId(x));
+          const groupConflictsUsr =
+            seedUsrIds.size > 0 &&
+            cleanGroup.some((x) => x.startsWith('usr_') && x !== 'usr_anonymous' && !seedUsrIds.has(x));
+          const groupConflictsEmail =
+            seedRealEmails.size > 0 &&
+            cleanGroup.some((x) => isRealEmailKey(x) && !seedRealEmails.has(x));
+          if (!groupConflictsUsr && !groupConflictsEmail) {
+            cleanGroup.forEach((x) => result.add(x));
+          }
         }
       }
     } catch {}
@@ -6388,20 +7100,75 @@ const normalizeSocialFollowListItem = (raw: any, targetUserId: string, side: 'fo
   };
 };
 
+const isTargetMatchingActiveUser = (targetIdentifier: string): boolean => {
+  const cleanTarget = String(targetIdentifier || '').trim().replace(/^@+/, '').toLowerCase();
+  if (!cleanTarget) return false;
+  const activeTokens = new Set<string>();
+  const addToken = (val: unknown) => {
+    const s = String(val ?? '').trim().replace(/^@+/, '').toLowerCase();
+    if (s) activeTokens.add(s);
+  };
+  if (activeMastiUserContext) {
+    addToken(activeMastiUserContext.mastiBaseUserId);
+    addToken(activeMastiUserContext.userId);
+    addToken(activeMastiUserContext.email);
+    addToken(activeMastiUserContext.uid);
+    addToken(activeMastiUserContext.userName);
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem('@masti_current_user');
+      if (raw) {
+        const cur = JSON.parse(raw);
+        if (cur && typeof cur === 'object') {
+          addToken(cur.mastiBaseUserId);
+          addToken(cur.email);
+          addToken(cur.uid);
+          addToken(cur.userId);
+          addToken(cur.username);
+        }
+      }
+    } catch {}
+  }
+  return activeTokens.has(cleanTarget);
+};
+
+const buildPublicMastiHeaders = (
+  queryId: string,
+  baseHeaders: Record<string, string> = {},
+): Record<string, string> => {
+  const out: Record<string, string> = {};
+  const xApiKey = baseHeaders['x-api-key'] || API_KEY;
+  if (xApiKey) out['x-api-key'] = xApiKey;
+  if (queryId) out['x-user-id'] = queryId;
+  return out;
+};
+
 export const getMastiBaseFollowers = async (userId: string) => {
   const cleanId = String(userId || '').trim().replace(/^@+(?=[^@]+$)/, '');
   const queryId = isMasterCreatorAdminIdentity(cleanId) ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : cleanId;
   if (!queryId) return { success: false, followers: [], total: 0, fromFallback: true };
   try {
     const baseHeaders = apiHeaders();
-    const res = await fetch(`${API_BASE}/api/v1/social/followers/${encodeURIComponent(queryId)}?_t=${Date.now()}`, {
+    const useOwnerHeaders = isTargetMatchingActiveUser(queryId) && Boolean(baseHeaders['Authorization']);
+    const ownerHeaders = {
+      ...baseHeaders,
+      ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryId }),
+    };
+    const publicHeaders = buildPublicMastiHeaders(queryId, baseHeaders);
+    const url = `${API_BASE}/api/v1/social/followers/${encodeURIComponent(queryId)}?_t=${Date.now()}`;
+    let res = await fetch(url, {
       cache: 'no-store',
-      headers: {
-        ...baseHeaders,
-        ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryId }),
-      },
+      headers: useOwnerHeaders ? ownerHeaders : publicHeaders,
     });
-    const data = await res.json().catch(() => null);
+    let data = await res.json().catch(() => null);
+    if (useOwnerHeaders && (res.status === 401 || res.status === 403 || !res.ok || !data || data.success === false)) {
+      res = await fetch(url, {
+        cache: 'no-store',
+        headers: publicHeaders,
+      });
+      data = await res.json().catch(() => null);
+    }
     if (res.ok && data && data.success !== false) {
       const rawList = Array.isArray(data)
         ? data
@@ -6439,14 +7206,25 @@ export const getMastiBaseFollowing = async (userId: string) => {
   if (!queryId) return { success: false, following: [], total: 0, fromFallback: true };
   try {
     const baseHeaders = apiHeaders();
-    const res = await fetch(`${API_BASE}/api/v1/social/following/${encodeURIComponent(queryId)}?_t=${Date.now()}`, {
+    const useOwnerHeaders = isTargetMatchingActiveUser(queryId) && Boolean(baseHeaders['Authorization']);
+    const ownerHeaders = {
+      ...baseHeaders,
+      ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryId }),
+    };
+    const publicHeaders = buildPublicMastiHeaders(queryId, baseHeaders);
+    const url = `${API_BASE}/api/v1/social/following/${encodeURIComponent(queryId)}?_t=${Date.now()}`;
+    let res = await fetch(url, {
       cache: 'no-store',
-      headers: {
-        ...baseHeaders,
-        ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryId }),
-      },
+      headers: useOwnerHeaders ? ownerHeaders : publicHeaders,
     });
-    const data = await res.json().catch(() => null);
+    let data = await res.json().catch(() => null);
+    if (useOwnerHeaders && (res.status === 401 || res.status === 403 || !res.ok || !data || data.success === false)) {
+      res = await fetch(url, {
+        cache: 'no-store',
+        headers: publicHeaders,
+      });
+      data = await res.json().catch(() => null);
+    }
     if (res.ok && data && data.success !== false) {
       const rawList = Array.isArray(data)
         ? data
@@ -6929,15 +7707,26 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
   }
   try {
     const baseHeaders = apiHeaders();
-    const res = await fetch(`${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}/synced-profile?_t=${Date.now()}`, {
-      headers: {
-        ...baseHeaders,
-        ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryIdentifier }),
-      },
+    const useOwnerHeaders = isTargetMatchingActiveUser(queryIdentifier) && Boolean(baseHeaders['Authorization']);
+    const ownerHeaders = {
+      ...baseHeaders,
+      ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryIdentifier }),
+    };
+    const publicHeaders = buildPublicMastiHeaders(queryIdentifier, baseHeaders);
+    const url = `${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}/synced-profile?_t=${Date.now()}`;
+    let res = await fetch(url, {
+      headers: useOwnerHeaders ? ownerHeaders : publicHeaders,
       cache: 'no-store',
     });
-    const data = await res.json();
-    if (data && data.success !== false) {
+    let data = await res.json().catch(() => null);
+    if (useOwnerHeaders && (res.status === 401 || res.status === 403 || !res.ok || !data || data.success === false)) {
+      res = await fetch(url, {
+        headers: publicHeaders,
+        cache: 'no-store',
+      });
+      data = await res.json().catch(() => null);
+    }
+    if (res.ok && data && data.success !== false) {
       const rootData = data.data && typeof data.data === 'object' ? data.data : {};
       const userObj = data.user || rootData.user || {};
       const profileObj = data.profile || rootData.profile || {};
@@ -7378,18 +8167,32 @@ export const getMastiBaseCreatorProfile = async (creatorId: string) => {
   const queryIdentifier = isIdentifierAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : cleanIdentifier;
   try {
     const baseHeaders = apiHeaders();
-    const res = await fetch(
-      `${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}?_t=${Date.now()}`,
-      {
-        headers: {
-          ...baseHeaders,
-          ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryIdentifier }),
-        },
-        cache: 'no-store',
-      },
+    const useOwnerHeaders = isTargetMatchingActiveUser(queryIdentifier) && Boolean(baseHeaders['Authorization']);
+    const ownerHeaders = {
+      ...baseHeaders,
+      ...(baseHeaders['x-user-id'] ? {} : { 'x-user-id': queryIdentifier }),
+    };
+    const publicHeaders = buildPublicMastiHeaders(queryIdentifier, baseHeaders);
+    const url = `${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}?_t=${Date.now()}`;
+    let res = await fetch(url, {
+      headers: useOwnerHeaders ? ownerHeaders : publicHeaders,
+      cache: 'no-store',
+    });
+    let raw = res.ok ? await res.json().catch(() => null) : null;
+    const rawHasFollowLists = Boolean(
+      raw &&
+        (Array.isArray(raw.followers) ||
+          Array.isArray(raw.data?.followers) ||
+          Array.isArray(raw.user?.followers)),
     );
+    if (useOwnerHeaders && (!res.ok || !raw || raw.success === false || !rawHasFollowLists)) {
+      res = await fetch(url, {
+        headers: publicHeaders,
+        cache: 'no-store',
+      });
+      raw = res.ok ? await res.json().catch(() => null) : null;
+    }
     if (res.ok) {
-      const raw = await res.json().catch(() => null);
       if (raw && raw.success !== false) {
         const unwrapped = unwrapMastiResponse<any>(raw) || {};
         const userObj = raw.user || unwrapped.user || raw.profile || unwrapped.profile || (unwrapped?.id ? unwrapped : {});
