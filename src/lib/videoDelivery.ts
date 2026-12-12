@@ -522,37 +522,7 @@ if (typeof window !== 'undefined') {
 }
 
 export const appendNetworkQueryParamsToHlsUrl = (rawUrl: string): string => {
-  const clean = String(rawUrl || '').trim();
-  if (!clean || !isHlsStreamUrl(clean)) return clean;
-  const t = getNetworkTelemetry();
-  const qualityMode = getVideoQualityModeSync();
-  const dataSaver = t.saveData || qualityMode === 'low' ? '1' : '0';
-  const networkType: '2g' | '3g' | '4g' | '5g' =
-    t.networkGeneration === '2g'
-      ? '2g'
-      : t.networkGeneration === '3g'
-        ? '3g'
-        : t.networkGeneration === '5g' || t.networkGeneration === 'wifi'
-          ? '5g'
-          : '4g';
-  const rawMbps = t.observedMbps ?? t.downlink;
-  const fallbackMbps =
-    networkType === '2g' ? 0.5 : networkType === '3g' ? 1.2 : networkType === '5g' ? 20 : 4.5;
-  const downlinkMbps =
-    rawMbps !== null && Number.isFinite(rawMbps) && rawMbps > 0
-      ? Number(rawMbps.toFixed(2))
-      : fallbackMbps;
-
-  // Preserve signed '?st=' and existing query parameters verbatim without re-encoding
-  const hashIdx = clean.indexOf('#');
-  const rawBeforeHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
-  const hashPart = hashIdx >= 0 ? clean.slice(hashIdx) : '';
-  const cleanedBeforeHash = rawBeforeHash
-    .replace(/([?&])(networkType|downlinkMbps|dataSaver)=[^&#]*/gi, '$1')
-    .replace(/([?&])&+/g, '$1')
-    .replace(/[?&]+$/g, '');
-  const sep = cleanedBeforeHash.includes('?') ? '&' : '?';
-  return `${cleanedBeforeHash}${sep}networkType=${networkType}&downlinkMbps=${downlinkMbps}&dataSaver=${dataSaver}${hashPart}`;
+  return String(rawUrl || '').trim();
 };
 
 export interface NetworkQualityPolicy {

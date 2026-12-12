@@ -1,3 +1,5 @@
+declare const process: { env: Record<string, string | undefined> };
+
 const resolveRuntimeEnv = (key: string): string => {
   try {
     const metaEnv = (import.meta as any)?.env;
@@ -16,18 +18,38 @@ const resolveRuntimeEnv = (key: string): string => {
   return '';
 };
 
+const readDefinedMastiBaseUrl = (): string => {
+  try {
+    return String(process.env.MASTI_BASE_URL || '').trim();
+  } catch {
+    return '';
+  }
+};
+
+const readDefinedMastiApiKey = (): string => {
+  try {
+    return String(process.env.MASTI_API_KEY || '').trim();
+  } catch {
+    return '';
+  }
+};
+
 export const MASTI_BASE_URL = (
-  String((import.meta as any)?.env?.VITE_MASTI_API_BASE || '').trim() ||
-  resolveRuntimeEnv('VITE_MASTI_API_BASE') ||
-  resolveRuntimeEnv('MASTI_BASE_URL') ||
-  'https://masti-base2.lovable.app'
+  String(
+    (import.meta as any)?.env?.VITE_MASTI_API_BASE ||
+      readDefinedMastiBaseUrl() ||
+      resolveRuntimeEnv('MASTI_BASE_URL') ||
+      resolveRuntimeEnv('VITE_MASTI_API_BASE') ||
+      'https://masti-base2.lovable.app',
+  ).trim()
 ).replace(/\/+$/, '');
 
-export const MASTI_API_KEY = (
-  String((import.meta as any).env?.VITE_MASTI_API_KEY || '').trim() ||
-  resolveRuntimeEnv('VITE_MASTI_API_KEY') ||
-  resolveRuntimeEnv('MASTI_API_KEY') ||
-  ''
+export const MASTI_API_KEY = String(
+  (import.meta as any)?.env?.VITE_MASTI_API_KEY ||
+    readDefinedMastiApiKey() ||
+    resolveRuntimeEnv('MASTI_API_KEY') ||
+    resolveRuntimeEnv('VITE_MASTI_API_KEY') ||
+    '',
 ).trim();
 
 export const MASTI_ADMIN_EMAIL = 'rajkalikumar8789@gmail.com';
@@ -50,7 +72,7 @@ const MB_BACKEND_ORIGIN_KEY = '@masti_backend_origin_v2';
 const migrateStaleMastiBackendStorageIfNeeded = () => {
   if (typeof localStorage === 'undefined') return;
   try {
-    const expectedTag = `${MASTI_BASE_URL}|${MASTI_API_KEY.slice(-8)}`;
+    const expectedTag = `${MASTI_BASE_URL}|v2`;
     const prevTag = localStorage.getItem(MB_BACKEND_ORIGIN_KEY);
     if (prevTag === expectedTag) return;
 
@@ -156,8 +178,8 @@ const isAdminIdentityValues = (values: Array<unknown>): boolean =>
   });
 
 const doesMbStorageMatchCurrentUser = (mbUser: any, cur: any): boolean => {
-  if (!cur || typeof cur !== 'object') return true;
-  if (!mbUser || typeof mbUser !== 'object') return true;
+  if (!cur || typeof cur !== 'object') return false;
+  if (!mbUser || typeof mbUser !== 'object') return false;
 
   const mbIsAdmin = isAdminIdentityValues([
     mbUser.email,
@@ -196,30 +218,25 @@ const doesMbStorageMatchCurrentUser = (mbUser: any, cur: any): boolean => {
     return false;
   }
 
-  return true;
+  return Boolean(curUid || curMbId || curEmail);
 };
 
 const readStoredTokenContextSync = (): MastiAuthHeaderContext => {
   if (typeof localStorage === 'undefined') return {};
   try {
-    const mbDirect = readMastiAuthStorage();
     const rawUser = localStorage.getItem('@masti_current_user');
     let cur: any = null;
     if (rawUser) {
       cur = JSON.parse(rawUser);
     }
+    if (!cur || typeof cur !== 'object' || (!cur.uid && !cur.mastiBaseUserId && !cur.email)) {
+      return {};
+    }
+
+    const mbDirect = readMastiAuthStorage();
     const mbMatchesCur = doesMbStorageMatchCurrentUser(mbDirect.user, cur);
     const trustedMb = mbMatchesCur ? mbDirect : { token: '', user: null, apiKey: '' };
 
-    const activeKey = normalizeSessionKey(
-      cur?.uid ||
-        cur?.mastiBaseUserId ||
-        trustedMb.user?.id ||
-        cur?.email ||
-        trustedMb.user?.email ||
-        localStorage.getItem(MB_ACTIVE_KEY_STORAGE) ||
-        '',
-    );
     const lookupKeys = Array.from(
       new Set(
         [
@@ -229,7 +246,6 @@ const readStoredTokenContextSync = (): MastiAuthHeaderContext => {
           cur?.email,
           trustedMb.user?.email,
           cur?.userId,
-          activeKey,
         ]
           .map(normalizeSessionKey)
           .filter(Boolean),
@@ -269,9 +285,7 @@ const readStoredTokenContextSync = (): MastiAuthHeaderContext => {
         trustedMb.user?.id ||
         cachedUidMapId ||
         realEmail ||
-        cur?.phoneNumber ||
         cur?.uid ||
-        rawEmail ||
         '',
     ).trim();
     const userName = String(
@@ -292,6 +306,29 @@ const readStoredTokenContextSync = (): MastiAuthHeaderContext => {
 };
 
 let activeHeaderOverrides: MastiAuthHeaderContext | null = null;
+let reauthHandler: (() => Promise<MastiAuthHeaderContext | null>) | null = null;
+let reauthInFlightPromise: Promise<MastiAuthHeaderContext | null> | null = null;
+
+export const registerMastiReauthHandler = (
+  handler: (() => Promise<MastiAuthHeaderContext | null>) | null,
+) => {
+  reauthHandler = handler;
+};
+
+const runSingleFlightReauth = async (): Promise<MastiAuthHeaderContext | null> => {
+  if (!reauthHandler) return null;
+  if (reauthInFlightPromise) return reauthInFlightPromise;
+  reauthInFlightPromise = (async () => {
+    try {
+      return await reauthHandler!();
+    } catch {
+      return null;
+    } finally {
+      reauthInFlightPromise = null;
+    }
+  })();
+  return reauthInFlightPromise;
+};
 
 export const setMastiApiAuthContext = (ctx: MastiAuthHeaderContext | null) => {
   activeHeaderOverrides = ctx;
@@ -325,9 +362,9 @@ export const unwrapMastiResponse = <T = any>(res: any): T => {
   if (typeof res !== 'object') return res as T;
   return (
     res.data ??
+    res.user ??
     res.videos ??
     res.feed ??
-    res.user ??
     res.challenges ??
     res
   ) as T;
@@ -346,45 +383,68 @@ export const mastiFetch = async (
     extraHeaders?: Record<string, string>;
     omitContentType?: boolean;
     timeoutMs?: number;
+    skipReauth?: boolean;
   } = {},
 ): Promise<Response> => {
   const url = resolveMastiApiUrl(pathOrUrl);
-  const { extraHeaders, omitContentType, timeoutMs, body, ...restInit } = init;
+  const { extraHeaders, omitContentType, timeoutMs, skipReauth, body, ...restInit } = init;
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
   const includeContentType = !omitContentType && !isFormData;
 
-  const headers = buildMastiHeaders(
-    {
-      ...(extraHeaders || {}),
-      ...((restInit.headers as Record<string, string>) || {}),
-    },
-    includeContentType,
-  );
+  const performOnce = async (overrideAuth?: MastiAuthHeaderContext | null): Promise<Response> => {
+    const authExtras: Record<string, string> = {};
+    if (overrideAuth?.token) authExtras['Authorization'] = `Bearer ${overrideAuth.token}`;
+    if (overrideAuth?.userId) authExtras['x-user-id'] = overrideAuth.userId;
+    if (overrideAuth?.apiKey) authExtras['x-api-key'] = overrideAuth.apiKey;
 
-  if (typeof AbortController !== 'undefined' && timeoutMs && timeoutMs > 0 && !restInit.signal) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
+    const headers = buildMastiHeaders(
+      {
+        ...(extraHeaders || {}),
+        ...((restInit.headers as Record<string, string>) || {}),
+        ...authExtras,
+      },
+      includeContentType,
+    );
+
+    if (typeof AbortController !== 'undefined' && timeoutMs && timeoutMs > 0 && !restInit.signal) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {}
+      }, timeoutMs);
       try {
-        controller.abort();
-      } catch {}
-    }, timeoutMs);
-    try {
-      return await fetch(url, {
-        ...restInit,
-        body,
-        headers,
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
+        return await fetch(url, {
+          ...restInit,
+          body,
+          headers,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return fetch(url, {
+      ...restInit,
+      body,
+      headers,
+    });
+  };
+
+  const firstRes = await performOnce();
+  if (
+    firstRes.status === 401 &&
+    !skipReauth &&
+    reauthHandler &&
+    !/\/api\/auth\/(firebase-login|logout|login)/i.test(url)
+  ) {
+    const refreshed = await runSingleFlightReauth();
+    if (refreshed?.token || refreshed?.userId) {
+      return performOnce(refreshed);
     }
   }
-
-  return fetch(url, {
-    ...restInit,
-    body,
-    headers,
-  });
+  return firstRes;
 };
 
 export const mastiJson = async <T = any>(
@@ -432,24 +492,26 @@ export const runMastiStartupHealthCheck = (
     let feedCount = 0;
 
     try {
-      const [healthRes, apiRootRes, feedRes] = await Promise.all([
-        mastiFetch('/api/health', { method: 'GET', timeoutMs: 7000, omitContentType: true }).catch(() => null),
-        mastiFetch('/api', { method: 'GET', timeoutMs: 7000, omitContentType: true }).catch(() => null),
-        mastiFetch('/api/videos/feed?page=1&limit=10&mode=for_you', {
-          method: 'GET',
-          timeoutMs: 7000,
-          omitContentType: true,
-        }).catch(() => null),
-      ]);
+      const apiRootRes = await mastiFetch('/api', {
+        method: 'GET',
+        timeoutMs: 7000,
+        omitContentType: true,
+        skipReauth: true,
+      }).catch(() => null);
 
-      if (healthRes) {
-        status = healthRes.status;
-        healthOk = healthRes.ok;
-      }
       if (apiRootRes) {
-        if (!status) status = apiRootRes.status;
+        status = apiRootRes.status;
         apiOk = apiRootRes.ok;
+        healthOk = apiRootRes.ok;
       }
+
+      const feedRes = await mastiFetch('/api/videos/feed?page=1&limit=10&mode=for_you', {
+        method: 'GET',
+        timeoutMs: 7000,
+        omitContentType: true,
+        skipReauth: true,
+      }).catch(() => null);
+
       if (feedRes && feedRes.ok) {
         feedOk = true;
         const feedJson = await feedRes.json().catch(() => null);
@@ -472,7 +534,12 @@ export const mastiEndpoints = {
   apiRoot: '/api',
   auth: {
     me: '/api/auth/me',
+    profile: '/api/auth/profile',
     firebaseLogin: '/api/auth/firebase-login',
+    google: '/api/auth/google',
+    phone: '/api/auth/phone',
+    login: '/api/auth/login',
+    logout: '/api/auth/logout',
     emailSync: '/api/auth/email-sync',
     profileMe: '/api/videos/social/profile/me',
     userSync: '/api/v1/social/user/sync',
@@ -482,6 +549,7 @@ export const mastiEndpoints = {
       `/api/v1/social/user/${encodeURIComponent(creatorId)}`,
     creatorFiles: (identifier: string) =>
       `/api/v1/social/user/${encodeURIComponent(identifier)}/files`,
+    users: '/api/v1/social/users',
     creators: '/api/v1/social/creators',
   },
   feed: (params: { userId?: string; mode?: 'for_you' | 'following' | 'latest'; page?: number; limit?: number }) => {
@@ -500,7 +568,7 @@ export const mastiEndpoints = {
     like: '/api/v1/social/like',
     comments: (mediaId: string) => `/api/v1/social/comments/${encodeURIComponent(mediaId)}`,
     comment: '/api/v1/social/comment',
-    commentLike: (commentId: string) => `/api/v1/social/comments/${encodeURIComponent(commentId)}/like`,
+    commentLike: (commentId: string) => `/api/v1/social/comment/${encodeURIComponent(commentId)}/like`,
     deleteComment: (commentId: string) => `/api/v1/social/comment/${encodeURIComponent(commentId)}`,
     follow: '/api/v1/social/follow',
     followers: (userId: string) => `/api/v1/social/followers/${encodeURIComponent(userId)}`,
@@ -523,6 +591,10 @@ export const mastiEndpoints = {
     detail: (id: string) => `/api/v1/media/${encodeURIComponent(id)}`,
     folders: '/api/v1/media/folders',
     upload: '/api/v1/media/upload',
+    uploadLegacy: '/api/videos/upload',
+    uploadChunkInit: '/api/v1/media/upload/chunk/init',
+    uploadChunk: '/api/v1/media/upload/chunk',
+    uploadChunkComplete: '/api/v1/media/upload/chunk/complete',
     poster: (id: string) => `/api/v1/media/${encodeURIComponent(id)}/poster`,
     autoQuality: (id: string) => `/api/v1/media/${encodeURIComponent(id)}/auto-quality`,
     stream: (id: string, quality?: string) =>
@@ -553,15 +625,23 @@ export const mastiEndpoints = {
     chatRead: (messageId: string) => `/api/v1/social/chat/read/${encodeURIComponent(messageId)}`,
     chatClear: '/api/v1/social/chat/clear',
     notifications: (userId: string) => `/api/v1/social/notifications/${encodeURIComponent(userId)}`,
+    notificationsLegacy: '/api/videos/social/notifications',
+    notificationCreate: '/api/v1/social/notifications/create',
     notificationRead: (id: string) => `/api/v1/social/notifications/read/${encodeURIComponent(id)}`,
     notificationsReadAll: (userId: string) =>
       `/api/v1/social/notifications/read-all/${encodeURIComponent(userId)}`,
+    notificationDelete: (userId: string, notifId: string) =>
+      `/api/v1/social/notifications/${encodeURIComponent(userId)}/${encodeURIComponent(notifId)}`,
+    notificationDeleteLegacy: (id: string) =>
+      `/api/videos/social/notifications/${encodeURIComponent(id)}`,
     call: '/api/v1/social/call',
     callSignal: '/api/v1/social/call/signal',
     callSignals: (userId: string) => `/api/v1/social/call/signals/${encodeURIComponent(userId)}`,
     callStatus: '/api/v1/social/call/status',
   },
   support: {
+    base: '/api/v1/social/support',
+    user: (userId: string) => `/api/v1/social/support/${encodeURIComponent(userId)}`,
     ticket: '/api/v1/social/support/ticket',
     tickets: '/api/v1/social/support/tickets',
   },

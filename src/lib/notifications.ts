@@ -634,11 +634,7 @@ try {
   }
 } catch {}
 
-/**
- * Creates and stores an isolated notification (synced to shared server + local cache).
- * Returns the created notification, or null if skipped (e.g. self-action or duplicate).
- */
-export const createIsolatedNotification = async (params: {
+export const createIsolatedNotification = async (_params: {
   recipientId: string;
   recipientAliases: string[];
   videoOwnerId?: string;
@@ -653,179 +649,8 @@ export const createIsolatedNotification = async (params: {
   title?: string;
   message?: string;
 }): Promise<AppNotification | null> => {
-  const {
-    recipientId,
-    recipientAliases,
-    videoOwnerId,
-    senderId,
-    senderAliases = [senderId],
-    senderName,
-    senderAvatar = '',
-    type,
-    videoId = '',
-    videoThumbnail = '',
-    comment = '',
-  } = params;
-
-  const expandedRecipientAliases = Array.from(
-    new Set(
-      [recipientId, videoOwnerId, ...recipientAliases, ...getCachedMastiBaseAliases([recipientId, videoOwnerId, ...recipientAliases])]
-        .map(normalizeId)
-        .filter((k) => Boolean(k) && k !== 'all' && !PLACEHOLDER_NOTIF_KEYS.has(k)),
-    ),
-  );
-  const cleanRecipient = normalizeId(recipientId || expandedRecipientAliases[0]);
-  const allRecipientAliases = expandedRecipientAliases;
-
-  const cleanSender = normalizeId(senderId || senderAliases[0]);
-  const allSenderAliases = Array.from(
-    new Set([senderId, ...senderAliases].map(normalizeId).filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)))
-  );
-  const normNotifType = String(type).toLowerCase();
-  const isSocialType = SOCIAL_SEMANTIC_TYPES.has(normNotifType) || !SYSTEM_MESSAGE_TYPES.has(normNotifType);
-
-  // 1. Validate recipient/sender and NEVER allow self or fake/anonymous social notifications
-  if (allRecipientAliases.length === 0 || allSenderAliases.length === 0) {
-    return null;
-  }
-  if (isSocialType && isActorSelf(allSenderAliases, allRecipientAliases)) {
-    return null;
-  }
-
-  // 2. Prevent duplicate notifications locally for non-follow actions (server enforces authoritative dedupe & re-follow)
-  const candidateNotification = {
-    type,
-    recipientId: cleanRecipient || allRecipientAliases[0],
-    recipientAliases: allRecipientAliases,
-    videoOwnerId: videoOwnerId ? String(videoOwnerId) : (cleanRecipient || allRecipientAliases[0]),
-    senderId: cleanSender || allSenderAliases[0],
-    senderAliases: allSenderAliases,
-    senderName,
-    videoId: videoId ? String(videoId) : '',
-    comment,
-  };
-  const isDuplicateEligible =
-    normNotifType !== 'follow' &&
-    (normNotifType !== 'comment' || Boolean(normalizeNotificationCommentText({ comment })));
-    if (
-      isNotificationDismissed(candidateNotification) ||
-      (isDuplicateEligible &&
-        (() => {
-          try {
-            if (typeof localStorage !== 'undefined') {
-              for (const alias of allRecipientAliases) {
-                const raw = localStorage.getItem(`@masti_notifs_${alias}`);
-                if (!raw) continue;
-                const cached = JSON.parse(raw);
-                if (
-                  Array.isArray(cached) &&
-                  cached.some((item: any) =>
-                    notificationsMatchSemantically(item, candidateNotification, { matchRecipient: true }),
-                  )
-                ) {
-                  return true;
-                }
-              }
-            }
-          } catch (err) {
-            console.warn('[Notification] Duplicate check error, proceeding safely:', err);
-          }
-          return false;
-        })())
-    ) {
-      return null;
-    }
-
-  // 3. Compose notification
-  const notificationId = `notif_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  const displaySender = senderName || `@${cleanSender}`;
-
-  const defaultTitle =
-    type === 'like' ? `${displaySender} liked your video` :
-    type === 'follow' ? `${displaySender} started following you` :
-    type === 'comment' ? `${displaySender} commented: "${comment.slice(0, 30)}"` :
-    type === 'save' ? `${displaySender} saved your video` :
-    type === 'share' ? `${displaySender} shared your video` :
-    (type === 'welcome' || type === 'admin_welcome') ? 'Welcome to Masti Video! 🎉' :
-    (type === 'verification' || type === 'verify') ? 'Account Verified (Blue Tick)' :
-    (type === 'monetization' || type === 'monetize') ? 'Monetization Enabled (Earning Active)' :
-    `${displaySender} sent you a notification`;
-
-  const defaultMessage =
-    type === 'like' ? 'liked your video' :
-    type === 'follow' ? 'started following you' :
-    type === 'comment' ? (comment || 'commented on your video') :
-    type === 'save' ? 'saved your video' :
-    type === 'share' ? 'shared your video' :
-    (type === 'welcome' || type === 'admin_welcome') ? `Welcome to Masti Video! Aapka account ${MASTER_CREATOR_ADMIN_DISPLAY_NAME} par successfully ban gaya hai. Reels dekhein, videos upload karein aur apna creator safar shuru karein! 🎬✨` :
-    (type === 'verification' || type === 'verify') ? 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉' :
-    (type === 'monetization' || type === 'monetize') ? 'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards se paise kama sakte hain! 💰🎉' :
-    'new activity';
-
-  let notification: AppNotification = {
-    notificationId,
-    id: notificationId,
-    recipientId: cleanRecipient || allRecipientAliases[0],
-    recipientAliases: allRecipientAliases,
-    videoOwnerId: videoOwnerId ? String(videoOwnerId) : (cleanRecipient || allRecipientAliases[0]),
-    senderId: cleanSender || allSenderAliases[0],
-    senderAliases: allSenderAliases,
-    senderName: displaySender,
-    senderAvatar,
-    fromUserId: `@${cleanSender || allSenderAliases[0]}`,
-    fromUserName: displaySender,
-    fromProfilePic: senderAvatar,
-    avatar: senderAvatar,
-    profilePic: senderAvatar,
-    type,
-    videoId: videoId ? String(videoId) : '',
-    videoThumbnail: videoThumbnail ? String(videoThumbnail) : '',
-    createdAt: new Date().toISOString(),
-    isRead: false,
-    read: false,
-    title: params.title || defaultTitle,
-    message: params.message || defaultMessage,
-    comment,
-  };
-
-  // 4. Persist to MastiBase (syncs system/welcome/monetization/verification/payout notices to server & writes recipient-scoped local cache)
-  try {
-    const mbResult = await createMastiBaseNotification({
-      ...notification,
-      recipientAliases: allRecipientAliases,
-    });
-    if (mbResult?.notification?.id) {
-      notification = {
-        ...notification,
-        id: String(mbResult.notification.id),
-        notificationId: String(mbResult.notification.notificationId || mbResult.notification.id),
-      };
-    }
-  } catch (err) {
-    console.warn('[Notification] MastiBase sync fallback:', err);
-    try {
-      allRecipientAliases.forEach(alias => {
-        const userKey = `@masti_notifs_${alias}`;
-        const raw = localStorage.getItem(userKey);
-        const userList = raw ? JSON.parse(raw) : [];
-        if (!userList.some((n: any) => n.id === notification.id || n.notificationId === notification.notificationId)) {
-          userList.unshift(notification);
-          localStorage.setItem(userKey, JSON.stringify(userList.slice(0, 100)));
-        }
-      });
-    } catch {}
-  }
-
-  // 5. Broadcast event within current window/tabs for live real-time response
-  try {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('masti-new-notification', { detail: notification })
-      );
-    }
-  } catch {}
-
-  return notification;
+  // Masti Base creates and stores notifications server-side on likes, comments, saves, shares, and follows.
+  return null;
 };
 
 /**
@@ -855,192 +680,17 @@ export const doesNotificationTargetAliases = (
   return true;
 };
 
-/**
- * Synchronously reads cached notifications for the active account aliases
- * from localStorage so Inbox & unread badges render on frame 1 without loading.
- */
 export const getCachedUserNotificationsSync = (
-  currentUserAliases: string[],
+  _currentUserAliases: string[],
 ): AppNotification[] => {
-  if (typeof localStorage === 'undefined' || !Array.isArray(currentUserAliases) || currentUserAliases.length === 0) {
-    return [];
-  }
-  const cachedExpanded = getCachedMastiBaseAliases(currentUserAliases);
-  const normSet = new Set<string>();
-  [...currentUserAliases, ...cachedExpanded].forEach((raw) => {
-    const cleaned = normalizeId(raw);
-    if (!cleaned || PLACEHOLDER_NOTIF_KEYS.has(cleaned)) return;
-    normSet.add(cleaned);
-    if (cleaned.includes('@')) {
-      const local = cleaned.split('@')[0]?.trim();
-      if (local && !PLACEHOLDER_NOTIF_KEYS.has(local)) {
-        normSet.add(local);
-      }
-    }
-  });
-  if (normSet.size === 0) return [];
-
-  const localReadIds = getLocalReadNotificationIds();
-  const localDismissedIds = getLocalDismissedNotificationIds();
-  const localDismissedSigs = getLocalDismissedNotificationSignatures();
-  const byId = new Map<string, AppNotification>();
-
-  for (const alias of normSet) {
-    try {
-      const key = `@masti_notifs_${alias}`;
-      const raw = localStorage.getItem(key);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) continue;
-      const validForAlias: any[] = [];
-      parsed.forEach((item: any) => {
-        if (!item || typeof item !== 'object') return;
-        const rawType = String(item.type || item.notificationType || '').trim().toLowerCase();
-        if (rawType === 'chat' || rawType === 'direct_chat_message') return;
-        const notifId = String(item.notificationId || item.id || item._id || '').replace(/^fs_/, '');
-        if (
-          !notifId ||
-          notifId === 'undefined' ||
-          notifId === 'null' ||
-          localDismissedIds.has(notifId) ||
-          isNotificationDismissed({ ...item, id: notifId, notificationId: notifId }, localDismissedIds, localDismissedSigs)
-        ) {
-          return;
-        }
-        if (!doesNotificationTargetAliases(item, normSet)) return;
-        validForAlias.push(item);
-
-        const actorMeta = resolveNotificationActorMeta(item);
-        const senderKeys = actorMeta.senderAliases;
-        const normalizedType = (rawType === 'bookmark' ? 'save' : (rawType || 'activity')) as AppNotification['type'];
-        const existing = byId.get(notifId);
-        const mergedRead = Boolean(
-          existing?.isRead || existing?.read || item.isRead || item.read || localReadIds.has(notifId),
-        );
-        const isSenderAdmin = actorMeta.isAdminActor;
-        byId.set(notifId, {
-          ...existing,
-          ...item,
-          ...(isSenderAdmin
-            ? (() => {
-                const adminPic = resolveMasterAdminAvatar(
-                  item.senderAvatar,
-                  item.fromProfilePic,
-                  item.avatar,
-                  item.profilePic,
-                );
-                return {
-                  actorId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
-                  senderId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
-                  senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                  fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                  actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                  fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
-                  senderAliases: actorMeta.senderAliases,
-                  senderAvatar: adminPic,
-                  fromProfilePic: adminPic,
-                  avatar: adminPic,
-                  profilePic: adminPic,
-                };
-              })()
-            : {
-                actorId: actorMeta.actorId || senderKeys[0] || '',
-                senderId: actorMeta.actorId || senderKeys[0] || '',
-                senderAliases: senderKeys,
-                senderName: actorMeta.actorName,
-                fromUserName: actorMeta.actorName,
-                actorName: actorMeta.actorName,
-                fromUserId: actorMeta.actorHandle,
-                senderAvatar: actorMeta.actorAvatar,
-                fromProfilePic: actorMeta.actorAvatar,
-                avatar: actorMeta.actorAvatar,
-                profilePic: actorMeta.actorAvatar,
-              }),
-          recipientId: item.recipientId || alias,
-          recipientAliases:
-            Array.isArray(item.recipientAliases) && item.recipientAliases.length > 0
-              ? item.recipientAliases
-              : [alias],
-          type: normalizedType,
-          notificationId: notifId,
-          id: notifId,
-          isRead: mergedRead,
-          read: mergedRead,
-        });
-      });
-      if (validForAlias.length !== parsed.length) {
-        localStorage.setItem(key, JSON.stringify(validForAlias));
-      }
-    } catch {}
-  }
-
-  return dedupeNotificationsSemantic(Array.from(byId.values()));
+  return [];
 };
 
-const compactNotificationForStorage = (item: any) => {
-  if (!item || typeof item !== 'object') return item;
-  const trimDataUrl = (val: unknown) => {
-    const s = String(val ?? '');
-    return s.startsWith('data:') && s.length > 2048 ? '' : s;
-  };
-  return {
-    ...item,
-    senderAvatar: trimDataUrl(item.senderAvatar),
-    fromProfilePic: trimDataUrl(item.fromProfilePic),
-    avatar: trimDataUrl(item.avatar),
-    profilePic: trimDataUrl(item.profilePic),
-    videoThumbnail: trimDataUrl(item.videoThumbnail),
-  };
-};
-
-/**
- * Synchronously persists the active account's non-dismissed notifications
- * across its @masti_notifs_<alias> keys with graceful QuotaExceeded handling.
- */
 export const saveUserNotificationsCacheSync = (
-  currentUserAliases: string[],
-  notifications: any[],
+  _currentUserAliases: string[],
+  _notifications: any[],
 ): void => {
-  if (typeof localStorage === 'undefined' || !Array.isArray(currentUserAliases) || !Array.isArray(notifications)) {
-    return;
-  }
-  const cachedExpanded = getCachedMastiBaseAliases(currentUserAliases);
-  const normAliasSet = new Set<string>();
-  [...currentUserAliases, ...cachedExpanded].forEach((raw) => {
-    const k = normalizeId(raw);
-    if (!k || PLACEHOLDER_NOTIF_KEYS.has(k)) return;
-    normAliasSet.add(k);
-    if (k.includes('@')) {
-      const local = k.split('@')[0]?.trim();
-      if (local && !PLACEHOLDER_NOTIF_KEYS.has(local)) normAliasSet.add(local);
-    }
-  });
-  const normAliases = Array.from(normAliasSet);
-  if (normAliases.length === 0) return;
-
-  const dismissedIds = getLocalDismissedNotificationIds();
-  const dismissedSigs = getLocalDismissedNotificationSignatures();
-  const safeList = dedupeNotificationsSemantic(
-    notifications.filter(
-      (n) =>
-        n &&
-        !isNotificationDismissed(n, dismissedIds, dismissedSigs) &&
-        doesNotificationTargetAliases(n, normAliasSet),
-    ),
-  )
-    .slice(0, 250)
-    .map(compactNotificationForStorage);
-
-  const caps = [250, 120, 50];
-  for (const alias of normAliases) {
-    const key = `@masti_notifs_${alias}`;
-    for (const cap of caps) {
-      try {
-        localStorage.setItem(key, JSON.stringify(safeList.slice(0, cap)));
-        break;
-      } catch {}
-    }
-  }
+  // Intentionally disabled: notifications are fetched exclusively from Masti Base server.
 };
 
 /**
@@ -1051,185 +701,96 @@ export const fetchUserNotifications = async (
   currentUserAliases: string[],
   options?: { onPartial?: (partial: AppNotification[]) => void },
 ): Promise<AppNotification[]> => {
-  const cachedExpanded = getCachedMastiBaseAliases(currentUserAliases);
-  const hasCachedUsrId = cachedExpanded.some((a) => a.startsWith('usr_') && a !== 'usr_anonymous');
-
-  const buildAliases = (extra: string[] = []) => {
-    const rawList: string[] = [];
-    const seen = new Set<string>();
-    [...currentUserAliases, ...cachedExpanded, ...extra].forEach((raw) => {
-      const cleaned = String(raw ?? '').trim().replace(/^@+/, '');
-      const norm = cleaned.toLowerCase();
-      if (!norm || PLACEHOLDER_NOTIF_KEYS.has(norm) || seen.has(norm)) return;
-      seen.add(norm);
-      rawList.push(cleaned);
+  const candidates = (Array.isArray(currentUserAliases) ? currentUserAliases : [])
+    .map((raw) => String(raw ?? '').trim().replace(/^@+/, ''))
+    .filter((v) => {
+      const norm = v.toLowerCase();
+      return Boolean(norm) && !PLACEHOLDER_NOTIF_KEYS.has(norm);
     });
-    return { rawList, normList: Array.from(seen) };
-  };
+  const mastiUserId =
+    candidates.find((c) => c.startsWith('usr_') && c !== 'usr_anonymous') ||
+    candidates[0] ||
+    '';
+  if (!mastiUserId) return [];
 
-  const initialAliases = buildAliases();
-  if (initialAliases.normList.length === 0) return [];
-
-  let normUserAliases = initialAliases.normList;
-  let normUserSet = new Set(normUserAliases);
-  const localReadIds = getLocalReadNotificationIds();
-  const localDismissedIds = getLocalDismissedNotificationIds();
-  const localDismissedSigs = getLocalDismissedNotificationSignatures();
-  const byId = new Map<string, AppNotification>();
-
-  const upsertIfForMe = (rawItem: any, fallbackId?: string) => {
-    if (!rawItem || typeof rawItem !== 'object') return;
-    const rawType = String(rawItem.type || rawItem.notificationType || '').trim().toLowerCase();
-    if (rawType === 'chat' || rawType === 'direct_chat_message') return;
-    const normalizedType = (rawType === 'bookmark' ? 'save' : (rawType || 'activity')) as AppNotification['type'];
-
-    const notifId = String(rawItem.notificationId || rawItem.id || rawItem._id || fallbackId || '').replace(/^fs_/, '');
-    if (
-      !notifId ||
-      notifId === 'undefined' ||
-      notifId === 'null' ||
-      localDismissedIds.has(notifId) ||
-      isNotificationDismissed({ ...rawItem, id: notifId, notificationId: notifId }, localDismissedIds, localDismissedSigs)
-    ) {
-      return;
-    }
-
-    if (!doesNotificationTargetAliases(rawItem, normUserSet)) return;
-
-    const actorMeta = resolveNotificationActorMeta(rawItem);
-    const senderKeys = actorMeta.senderAliases;
-
-    const existing = byId.get(notifId);
-    const mergedRead = Boolean(
-      existing?.isRead ||
-      existing?.read ||
-      rawItem.isRead ||
-      rawItem.read ||
-      localReadIds.has(notifId),
-    );
-    const isSenderAdmin = actorMeta.isAdminActor;
-    byId.set(notifId, {
-      ...existing,
-      ...rawItem,
-      ...(isSenderAdmin
-        ? (() => {
-            const adminPic = resolveMasterAdminAvatar(
-              rawItem.senderAvatar,
-              rawItem.fromProfilePic,
-              rawItem.avatar,
-              rawItem.profilePic,
-            );
-            return {
-              actorId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
-              senderId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
-              senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-              fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-              actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-              fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
-              senderAliases: actorMeta.senderAliases,
-              senderAvatar: adminPic,
-              fromProfilePic: adminPic,
-              avatar: adminPic,
-              profilePic: adminPic,
-            };
-          })()
-        : {
-            actorId: actorMeta.actorId || senderKeys[0] || '',
-            senderId: actorMeta.actorId || senderKeys[0] || '',
-            senderAliases: senderKeys,
-            senderName: actorMeta.actorName,
-            fromUserName: actorMeta.actorName,
-            actorName: actorMeta.actorName,
-            fromUserId: actorMeta.actorHandle,
-            senderAvatar: actorMeta.actorAvatar,
-            fromProfilePic: actorMeta.actorAvatar,
-            avatar: actorMeta.actorAvatar,
-            profilePic: actorMeta.actorAvatar,
-          }),
-      type: normalizedType,
-      notificationId: notifId,
-      id: notifId,
-      isRead: mergedRead,
-      read: mergedRead,
-    });
-  };
-
-  const emitPartial = () => {
-    if (!options?.onPartial || byId.size === 0) return;
-    try {
-      options.onPartial(dedupeNotificationsSemantic(Array.from(byId.values())));
-    } catch {}
-  };
-
-  // Seed immediately from synchronous localStorage cache before any network wait (fail-closed recipient check)
-  try {
-    for (const alias of normUserAliases) {
-      const raw = localStorage.getItem(`@masti_notifs_${alias}`);
-      if (!raw) continue;
-      const cached = JSON.parse(raw);
-      if (Array.isArray(cached)) {
-        cached.forEach((item: any) => upsertIfForMe(item));
-      }
-    }
-    emitPartial();
-  } catch {}
-
-  const hasCachedRealEmail = cachedExpanded.some(
-    (a) => a.includes('@') && !/@(masti\.in|mastiapp\.io|phone\.firebase\.masti\.in)$/i.test(a),
+  const normUserSet = new Set(
+    candidates.map((c) => c.toLowerCase()),
   );
-  const mastiBasePromise = (async () => {
-    const resolvedExpanded =
-      hasCachedUsrId && hasCachedRealEmail
-        ? cachedExpanded
-        : await resolveMastiBaseOwnerAliases([
-            ...currentUserAliases,
-            ...cachedExpanded,
-          ]).catch(() => cachedExpanded);
-    const updated = buildAliases(resolvedExpanded);
-    normUserAliases = updated.normList;
-    normUserSet = new Set(normUserAliases);
+  normUserSet.add(mastiUserId.toLowerCase());
 
-    const remoteCandidates = updated.rawList
-      .filter((a) => !/^user_[a-z0-9]{6,}$/i.test(a) || a.startsWith('usr_'))
-      .sort((a, b) => {
-        const rank = (v: string) =>
-          v.startsWith('usr_') ? 0 : v.includes('@') ? 1 : v.length >= 20 ? 2 : 3;
-        return rank(a) - rank(b);
-      })
-      .slice(0, 3);
+  const byId = new Map<string, AppNotification>();
+  const remoteNotifs = await getMastiBaseNotifications(mastiUserId);
+  if (Array.isArray(remoteNotifs)) {
+    remoteNotifs.forEach((rawItem: any) => {
+      if (!rawItem || typeof rawItem !== 'object') return;
+      const rawType = String(rawItem.type || rawItem.notificationType || '').trim().toLowerCase();
+      if (rawType === 'chat' || rawType === 'direct_chat_message') return;
+      const normalizedType = (rawType === 'bookmark' ? 'save' : (rawType || 'activity')) as AppNotification['type'];
+      const notifId = String(rawItem.notificationId || rawItem.id || rawItem._id || '').replace(/^fs_/, '');
+      if (!notifId || notifId === 'undefined' || notifId === 'null') return;
+      if (!isValidRealNotificationActor(rawItem)) return;
 
-    await Promise.allSettled(
-      remoteCandidates.map(async (alias) => {
-        try {
-          const remoteNotifs = await getMastiBaseNotifications(alias);
-          if (Array.isArray(remoteNotifs) && remoteNotifs.length > 0) {
-            remoteNotifs.forEach((n: any) => upsertIfForMe(n));
-            emitPartial();
-          }
-        } catch {}
-      }),
-    );
-  })();
-
-  await Promise.allSettled([mastiBasePromise]);
-
-  // 4. Re-merge recipient-specific offline cache for any newly discovered aliases (strict recipient check)
-  try {
-    for (const alias of normUserAliases) {
-      const userKey = `@masti_notifs_${alias}`;
-      const raw = localStorage.getItem(userKey);
-      if (raw) {
-        const cached = JSON.parse(raw);
-        if (Array.isArray(cached)) {
-          cached.forEach((item: any) => upsertIfForMe(item));
-        }
+      const actorMeta = resolveNotificationActorMeta(rawItem);
+      const semanticType = getSemanticNotificationType(rawItem);
+      if (SOCIAL_SEMANTIC_TYPES.has(semanticType) && actorMeta.senderAliases.some((s) => normUserSet.has(s))) {
+        return;
       }
-    }
-  } catch {}
+
+      const senderKeys = actorMeta.senderAliases;
+      const isSenderAdmin = actorMeta.isAdminActor;
+      const isRead = Boolean(rawItem.isRead || rawItem.read);
+      byId.set(notifId, {
+        ...rawItem,
+        ...(isSenderAdmin
+          ? (() => {
+              const adminPic = resolveMasterAdminAvatar(
+                rawItem.senderAvatar,
+                rawItem.fromProfilePic,
+                rawItem.avatar,
+                rawItem.profilePic,
+              );
+              return {
+                actorId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                senderId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
+                senderAliases: actorMeta.senderAliases,
+                senderAvatar: adminPic,
+                fromProfilePic: adminPic,
+                avatar: adminPic,
+                profilePic: adminPic,
+              };
+            })()
+          : {
+              actorId: actorMeta.actorId || senderKeys[0] || '',
+              senderId: actorMeta.actorId || senderKeys[0] || '',
+              senderAliases: senderKeys,
+              senderName: actorMeta.actorName,
+              fromUserName: actorMeta.actorName,
+              actorName: actorMeta.actorName,
+              fromUserId: actorMeta.actorHandle,
+              senderAvatar: actorMeta.actorAvatar,
+              fromProfilePic: actorMeta.actorAvatar,
+              avatar: actorMeta.actorAvatar,
+              profilePic: actorMeta.actorAvatar,
+            }),
+        recipientId: rawItem.recipientId || mastiUserId,
+        type: normalizedType,
+        notificationId: notifId,
+        id: notifId,
+        isRead,
+        read: isRead,
+      });
+    });
+  }
 
   const list = dedupeNotificationsSemantic(Array.from(byId.values()));
-  if (list.length > 0) {
-    preserveMastiBaseNotificationsLocally(normUserAliases, list);
+  if (options?.onPartial && list.length > 0) {
+    try {
+      options.onPartial(list);
+    } catch {}
   }
   return list;
 };
@@ -1270,26 +831,15 @@ export const countUserUnreadNotifications = async (
  */
 export const markUserNotificationsAsRead = async (
   currentUserAliases: string[],
-  notificationIds?: string[]
+  notificationIds?: string[],
 ): Promise<void> => {
-  const expandedAliases = [...currentUserAliases, ...getCachedMastiBaseAliases(currentUserAliases)];
-  const normUserAliases = Array.from(
-    new Set(expandedAliases.map(normalizeId).filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k))),
-  );
-  if (normUserAliases.length === 0) return;
+  const candidates = (Array.isArray(currentUserAliases) ? currentUserAliases : [])
+    .map((raw) => String(raw ?? '').trim().replace(/^@+/, ''))
+    .filter((v) => Boolean(v) && !PLACEHOLDER_NOTIF_KEYS.has(v.toLowerCase()));
+  const primaryOwner =
+    candidates.find((c) => c.startsWith('usr_') && c !== 'usr_anonymous') || candidates[0] || '';
+  if (!primaryOwner) return;
 
-  if (Array.isArray(notificationIds) && notificationIds.length > 0) {
-    markLocalReadNotificationIds(notificationIds);
-  }
-
-  const targetIds =
-    notificationIds && notificationIds.length > 0
-      ? new Set(notificationIds.map((id) => String(id || '').trim().replace(/^fs_/, '')).filter(Boolean))
-      : null;
-
-  // 1. Update on MastiBase Cloud + shared server
-  const primaryOwnerAlias =
-    normUserAliases.find((a) => a.includes('@')) || normUserAliases[0] || '';
   try {
     if (notificationIds && notificationIds.length > 0) {
       await Promise.all(
@@ -1297,39 +847,16 @@ export const markUserNotificationsAsRead = async (
           .map((id) => String(id || '').trim().replace(/^fs_/, ''))
           .filter(Boolean)
           .slice(0, 20)
-          .map((cleanId) => markMastiBaseNotificationRead(cleanId, primaryOwnerAlias).catch(() => null)),
+          .map((cleanId) => markMastiBaseNotificationRead(cleanId, primaryOwner).catch(() => null)),
       );
-    } else if (primaryOwnerAlias) {
-      await markMastiBaseAllNotificationsRead(primaryOwnerAlias).catch(() => null);
+    } else {
+      await markMastiBaseAllNotificationsRead(primaryOwner).catch(() => null);
     }
   } catch (err) {
     console.warn('[Notification] MastiBase read status sync warning:', err);
   }
-  // 2. Update user localStorage cache
-  try {
-    for (const alias of normUserAliases) {
-      const userKey = `@masti_notifs_${alias}`;
-      const raw = localStorage.getItem(userKey);
-      if (raw) {
-        const cached = JSON.parse(raw);
-        if (Array.isArray(cached)) {
-          const updated = cached.map((item: any) => {
-            const itemIds = collectNotificationIds(item);
-            if (!targetIds || itemIds.some((id) => targetIds.has(id))) {
-              return { ...item, isRead: true, read: true };
-            }
-            return item;
-          });
-          localStorage.setItem(userKey, JSON.stringify(updated));
-        }
-      }
-    }
-  } catch {}
 };
 
-/**
- * Permanently dismisses/removes selected notifications from server, database, local storage caches, and MastiBase Cloud.
- */
 export const dismissUserNotifications = async (
   currentUserAliases: string[],
   notificationIds: string[],
@@ -1349,93 +876,20 @@ export const dismissUserNotifications = async (
         .filter((id) => Boolean(id) && id !== 'undefined' && id !== 'null'),
     ),
   );
-  if (cleanIds.length === 0 && dismissedItems.length === 0) return;
+  if (cleanIds.length === 0) return;
 
-  if (cleanIds.length > 0) {
-    markLocalDismissedNotificationIds(cleanIds);
-  }
-  const immediateExpanded = Array.from(
-    new Set(
-      [...currentUserAliases, ...getCachedMastiBaseAliases(currentUserAliases)]
-        .map(normalizeId)
-        .filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)),
-    ),
-  );
-  if (dismissedItems.length > 0) {
-    markLocalDismissedNotificationSignatures(dismissedItems, immediateExpanded);
-  }
+  const candidates = (Array.isArray(currentUserAliases) ? currentUserAliases : [])
+    .map((raw) => String(raw ?? '').trim().replace(/^@+/, ''))
+    .filter((v) => Boolean(v) && !PLACEHOLDER_NOTIF_KEYS.has(v.toLowerCase()));
+  const primaryOwner =
+    candidates.find((c) => c.startsWith('usr_') && c !== 'usr_anonymous') || candidates[0] || '';
+  if (!primaryOwner) return;
 
-  const expandedAliases = [...currentUserAliases, ...getCachedMastiBaseAliases(currentUserAliases)];
-  const resolvedExpanded = await resolveMastiBaseOwnerAliases(expandedAliases).catch(() => expandedAliases);
-  const normUserAliases = Array.from(
-    new Set(
-      [...expandedAliases, ...resolvedExpanded]
-        .map(normalizeId)
-        .filter((k) => Boolean(k) && !PLACEHOLDER_NOTIF_KEYS.has(k)),
-    ),
-  );
-  if (dismissedItems.length > 0 && normUserAliases.length > immediateExpanded.length) {
-    markLocalDismissedNotificationSignatures(dismissedItems, normUserAliases);
-  }
-  const idSet = new Set(cleanIds);
-  const dismissedIdsNow = getLocalDismissedNotificationIds();
-  const dismissedSigsNow = getLocalDismissedNotificationSignatures();
-
-  const matchesDismissed = (item: any, docId?: string): boolean => {
-    if (!item || typeof item !== 'object') return false;
-    const itemIds = collectNotificationIds(item, docId);
-    if (itemIds.some((nid) => idSet.has(nid))) return true;
-    if (isNotificationDismissed(item, dismissedIdsNow, dismissedSigsNow)) return true;
-    return dismissedItems.some((d) => notificationsMatchForDismissal(item, d));
-  };
-
-  const remainingSafe = Array.isArray(options?.remainingNotifications)
-    ? options!.remainingNotifications
-        .filter((item) => item && !matchesDismissed(item))
-        .map((item) => {
-          const cleanId = collectNotificationIds(item)[0] || '';
-          return cleanId ? { ...item, id: cleanId, notificationId: cleanId } : item;
-        })
-    : [];
-
-  // Preserve remaining non-dismissed notifications before clearing MastiBase remote user inbox
-  if (remainingSafe.length > 0 && normUserAliases.length > 0) {
-    preserveMastiBaseNotificationsLocally(normUserAliases, remainingSafe);
-  }
-
-  // Remove dismissed items from every @masti_notifs_* AND @masti_inbox_notifications_* localStorage cache
-  try {
-    if (typeof localStorage !== 'undefined') {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (
-          !key ||
-          (!key.startsWith('@masti_notifs_') && !key.startsWith('@masti_inbox_notifications_'))
-        ) {
-          continue;
-        }
-        const raw = localStorage.getItem(key);
-        if (!raw) continue;
-        try {
-          const cached = JSON.parse(raw);
-          if (Array.isArray(cached)) {
-            const filtered = cached.filter((item: any) => !matchesDismissed(item));
-            if (filtered.length !== cached.length) {
-              localStorage.setItem(key, JSON.stringify(filtered));
-            }
-          }
-        } catch {}
-      }
-    }
-  } catch {}
-
-  // Delete permanently on MastiBase Cloud API
   try {
     await deleteMastiBaseNotifications(
-      [...currentUserAliases, ...normUserAliases],
+      [primaryOwner],
       cleanIds,
       dismissedItems,
-      remainingSafe,
     );
   } catch (err) {
     console.warn('[Notification] Could not delete on MastiBase:', err);
@@ -1791,59 +1245,10 @@ export const markFirstTimeWelcomeNoticeSent = (identities: Array<string | null |
  * Delivers an official Welcome to Masti Video notification from Admin (Masti Video Official)
  * once when a user creates a new account for the first time.
  */
-export const deliverFirstTimeWelcomeNotice = async (params: {
+export const deliverFirstTimeWelcomeNotice = async (_params: {
   recipientId: string;
   recipientAliases: string[];
   recipientName?: string;
 }): Promise<AppNotification | null> => {
-  const { recipientId, recipientAliases } = params;
-  const rawRecipientList = Array.from(
-    new Set([recipientId, ...(Array.isArray(recipientAliases) ? recipientAliases : [])].map((v) => String(v ?? '').trim()).filter(Boolean)),
-  );
-  if (rawRecipientList.length === 0) return null;
-
-  if (isMasterCreatorAdminIdentity(...rawRecipientList)) {
-    return null;
-  }
-
-  const persistentMarkerKeys = rawRecipientList.filter((val) => {
-    const clean = normalizeId(val);
-    if (!clean || PLACEHOLDER_NOTIF_KEYS.has(clean)) return false;
-    return val.includes('@') || clean.startsWith('usr_') || clean.length >= 16 || val === recipientId;
-  });
-
-  if (hasReceivedFirstTimeWelcomeNotice(persistentMarkerKeys)) {
-    markFirstTimeWelcomeNoticeSent(persistentMarkerKeys);
-    return null;
-  }
-
-  const adminId = MASTER_CREATOR_ADMIN_MASTIBASE_ID;
-  const adminHandle = MASTER_CREATOR_ADMIN_HANDLE.replace(/^@+/, '');
-  const adminEmail = MASTER_CREATOR_ADMIN_EMAIL;
-  const adminDisplayName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
-  const adminAvatar = resolveMasterAdminAvatar();
-
-  const title = 'Welcome to Masti Video! 🎉';
-  const messageText =
-    `Welcome to Masti Video! Aapka account ${adminDisplayName} par successfully ban gaya hai. Reels dekhein, apna talent share karein aur naye creators se judein! 🎬✨`;
-
-  markFirstTimeWelcomeNoticeSent(persistentMarkerKeys);
-
-  try {
-    const created = await createIsolatedNotification({
-      recipientId: recipientId || rawRecipientList[0],
-      recipientAliases: rawRecipientList,
-      senderId: adminId,
-      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
-      senderName: adminDisplayName,
-      senderAvatar: adminAvatar,
-      type: 'welcome',
-      title,
-      message: messageText,
-    });
-    return created;
-  } catch (err) {
-    console.warn('[Notification] deliverFirstTimeWelcomeNotice failed:', err);
-    return null;
-  }
+  return null;
 };

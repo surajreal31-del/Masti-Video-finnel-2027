@@ -734,12 +734,12 @@ export const Video = forwardRef<any, any>((props, ref) => {
           });
         });
 
-        hls.attachMedia(el);
         hls.on(Hls.Events.MEDIA_ATTACHED, () => {
           if (hlsRef.current === hls && !unmountedRef.current) {
             hls.loadSource(targetUri);
           }
         });
+        hls.attachMedia(el);
         return;
       }
 
@@ -1646,7 +1646,7 @@ export const Video = forwardRef<any, any>((props, ref) => {
           zIndex: 1,
           width: '100%',
           height: '100%',
-          display: uri ? 'block' : 'none',
+          visibility: uri ? 'visible' : 'hidden',
           pointerEvents: props.useNativeControls ? 'auto' : 'none',
           userSelect: 'none',
           WebkitUserSelect: 'none',

@@ -154,9 +154,11 @@ export default function LoginBottomSheet({ visible, onClose, onLogin, allowAddAc
     }
     setLoading(true);
     setError('');
+    setResetMessage('');
     const res: any = await signInWithEmail(emailOrUser.trim(), password);
     setLoading(false);
     if (res.success) onLogin();
+    else if (res.needsEmailVerification) setResetMessage(res.error || 'Please verify your email first.');
     else setError(res.error || 'Login failed.');
   };
 
@@ -176,10 +178,14 @@ export default function LoginBottomSheet({ visible, onClose, onLogin, allowAddAc
     }
     setLoading(true);
     setError('');
+    setResetMessage('');
     const res: any = await signUpWithEmail(cleanEmail, password);
     setLoading(false);
     if (res.success) onLogin();
-    else setError(res.error || 'Could not create account.');
+    else if (res.needsEmailVerification) {
+      setResetMessage(res.message || 'Verification link sent to your email. Verify it, then log in.');
+      setIsSignUp(false);
+    } else setError(res.error || 'Could not create account.');
   };
 
   const handleEmailSubmit = () => {

@@ -19,7 +19,7 @@ const MASTI_BASE_URL = String(
   .trim()
   .replace(/\/+$/, '');
 const MASTI_BASE_API_KEY = String(
-  process.env.MASTI_API_KEY || process.env.VITE_MASTI_API_KEY || 'mb_live_1fab7bc1a6dcd42de2573847',
+  process.env.MASTI_API_KEY || process.env.VITE_MASTI_API_KEY || '',
 ).trim();
 
 const app = express();

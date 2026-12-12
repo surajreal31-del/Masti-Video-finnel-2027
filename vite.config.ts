@@ -10,10 +10,18 @@ const __dirname = path.dirname(__filename);
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const mastiBaseUrl = String(
-    env.MASTI_BASE_URL || env.VITE_MASTI_API_BASE || 'https://masti-base2.lovable.app',
+    env.MASTI_BASE_URL ||
+      process.env.MASTI_BASE_URL ||
+      env.VITE_MASTI_API_BASE ||
+      process.env.VITE_MASTI_API_BASE ||
+      'https://masti-base2.lovable.app',
   ).replace(/\/+$/, '');
   const mastiApiKey = String(
-    env.MASTI_API_KEY || env.VITE_MASTI_API_KEY || '',
+    env.MASTI_API_KEY ||
+      process.env.MASTI_API_KEY ||
+      env.VITE_MASTI_API_KEY ||
+      process.env.VITE_MASTI_API_KEY ||
+      '',
   ).trim();
 
   return {

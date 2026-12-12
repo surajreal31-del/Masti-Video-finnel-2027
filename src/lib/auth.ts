@@ -11,6 +11,8 @@ import {
   initializeAuth,
   onAuthStateChanged as firebaseOnAuthStateChanged,
   RecaptchaVerifier,
+  reload,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithCredential,
   signInWithEmailAndPassword,
@@ -27,6 +29,7 @@ import {
   mastiFetch,
   persistMastiAuthStorage,
   readMastiAuthStorage,
+  registerMastiReauthHandler,
 } from '../services/mastiApi';
 import {
   clearMastiBaseUserSession,
@@ -241,7 +244,27 @@ const normalizeAuthAvatarCandidate = (url: unknown, isMasterAdmin = false): stri
   return resolved;
 };
 
+const isPasswordAccountUnverified = (userObj: any): boolean => {
+  if (!userObj || typeof userObj !== 'object') return false;
+  const providerIds: string[] = [];
+  if (typeof userObj.providerId === 'string') providerIds.push(userObj.providerId);
+  if (Array.isArray(userObj.providerData)) {
+    userObj.providerData.forEach((p: any) => {
+      if (p?.providerId) providerIds.push(String(p.providerId));
+    });
+  }
+  const isGoogleOrPhone = providerIds.some(
+    (id) => id === 'google.com' || id === 'phone',
+  );
+  if (isGoogleOrPhone) return false;
+  const isPassword = providerIds.includes('password');
+  return isPassword && userObj.emailVerified !== true;
+};
+
 export async function syncUserWithMastiBase(firebaseUser: any) {
+  if (isPasswordAccountUnverified(firebaseUser)) {
+    return null;
+  }
   const dedupeUid = String(firebaseUser?.uid || firebaseUser?.email || '').trim();
   if (dedupeUid) {
     const existing = syncInFlightByUid.get(dedupeUid);
@@ -379,49 +402,26 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
 
     let loginJson: any = null;
     if (firebaseIdToken) {
-      const loginBody: any = {
-        firebaseIdToken,
-        firebaseUid: uid,
-        email: effectiveLoginEmail,
-        name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || 'Masti Creator'),
-        username: rawHandle || undefined,
-        ...(phoneNumber ? { phoneNumber } : {}),
-      };
-      // Only send avatarUrl in firebase-login when user explicitly has a custom local DP;
-      // otherwise let MastiBase return the user's saved custom DP without overwriting it with Google photoURL.
-      if (validLocalAvatar) {
-        loginBody.avatarUrl = validLocalAvatar;
-      }
-
-      const callFirebaseLogin = async (body: Record<string, any>) => {
+      const callFirebaseLogin = async (tokenValue: string) => {
         const res = await mastiFetch(mastiEndpoints.auth.firebaseLogin, {
           method: 'POST',
+          skipReauth: true,
           extraHeaders: {
             ...(MASTI_API_KEY ? { 'x-api-key': MASTI_API_KEY } : {}),
           },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ firebaseIdToken: tokenValue }),
         });
         const data = await res.json().catch(() => null);
         return { res, data };
       };
 
-      let attempt = await callFirebaseLogin(loginBody);
+      let attempt = await callFirebaseLogin(firebaseIdToken);
       if (attempt.res.status === 401 && tokenSource) {
         const refreshed = String(await tokenSource.getIdToken(true).catch(() => '') || '').trim();
         if (refreshed && refreshed !== firebaseIdToken) {
           firebaseIdToken = refreshed;
-          attempt = await callFirebaseLogin({ ...loginBody, firebaseIdToken });
+          attempt = await callFirebaseLogin(refreshed);
         }
-      }
-      if (
-        !attempt.res.ok &&
-        (attempt.res.status === 400 || attempt.res.status === 409) &&
-        loginBody.username &&
-        /username|taken/i.test(String(attempt.data?.error || attempt.data?.message || ''))
-      ) {
-        const retryBody = { ...loginBody };
-        delete retryBody.username;
-        attempt = await callFirebaseLogin(retryBody);
       }
       if (attempt.data) {
         const returnedLoginEmail = String(attempt.data?.user?.email || '').trim().toLowerCase();
@@ -464,54 +464,23 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
             '',
         ).trim();
 
-    // If Firebase ID token wasn't available (e.g. Android persistent session restore or account switch)
-    // and we still don't have a per-user MastiBase token, call /api/auth/email-sync first for real emails.
-    if (!returnedToken && hasRealLoginEmail) {
-      try {
-        const emailSyncBody: Record<string, any> = {
-          email: effectiveLoginEmail,
-          firebaseUid: uid || undefined,
-          name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || 'Masti Creator'),
-          username: rawHandle || undefined,
-          userName: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || 'Masti Creator'),
-          ...(validLocalAvatar ? { avatarUrl: validLocalAvatar, userAvatar: validLocalAvatar } : {}),
-        };
-        const esRes = await mastiFetch(mastiEndpoints.auth.emailSync, {
-          method: 'POST',
-          extraHeaders: {
-            ...(MASTI_API_KEY ? { 'x-api-key': MASTI_API_KEY } : {}),
-            ...(resolvedMbId ? { 'x-user-id': resolvedMbId } : { 'x-user-id': effectiveLoginEmail }),
-          },
-          body: JSON.stringify(emailSyncBody),
-        }).catch(() => null);
-        if (esRes && esRes.ok) {
-          const esJson = await esRes.json().catch(() => null);
-          const esEmail = String(esJson?.user?.email || '').trim().toLowerCase();
-          const esIsAdmin = isMasterCreatorAdminIdentity(esJson?.user?.id, esEmail);
-          if (esJson && esIsAdmin === isMasterAdmin && (isMasterAdmin || !esEmail || esEmail === effectiveLoginEmail)) {
-            if (!loginJson) loginJson = esJson;
-            const esTok = String(esJson.token || esJson.accessToken || esJson.jwt || '').trim();
-            const esKey = String(esJson.user?.apiKey || esJson.apiKey || '').trim();
-            const esId = String(esJson.user?.id || esJson.mastiBaseUserId || '').trim();
-            if (esTok) returnedToken = esTok;
-            if (esKey) returnedApiKey = esKey;
-            if (!isMasterAdmin && esId) resolvedMbId = esId;
-          }
-        }
-      } catch {}
-    }
-
+    const remoteMbUser = loginJson?.user || loginJson?.data?.user || null;
+    const remoteMbData = loginJson?.data && typeof loginJson.data === 'object' ? loginJson.data : {};
     const remoteMbAvatar = normalizeAuthAvatarCandidate(
-      loginJson?.user?.avatarUrl || loginJson?.user?.profileImage || '',
+      remoteMbUser?.avatarUrl ||
+        remoteMbUser?.profileImage ||
+        remoteMbUser?.avatar ||
+        remoteMbData?.avatarUrl ||
+        '',
       isMasterAdmin,
     );
-    const validAvatar = validLocalAvatar || remoteMbAvatar || validGoogleAvatar || '';
+    const validAvatar = validLocalAvatar || remoteMbAvatar || (!remoteMbUser ? validGoogleAvatar : '') || '';
 
-    let effectiveBearerToken = returnedToken || firebaseIdToken;
+    const effectiveBearerToken = returnedToken;
 
     if (resolvedMbId || effectiveBearerToken || returnedApiKey || loginJson?.user) {
       persistMastiAuthStorage({
-        token: returnedToken || effectiveBearerToken || undefined,
+        token: returnedToken || undefined,
         user:
           loginJson?.user ||
           (resolvedMbId
@@ -556,165 +525,29 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       }
     }
 
-    if ((effectiveBearerToken || (isMasterAdmin && MASTI_API_KEY)) && (email || resolvedMbId)) {
-      const socialLinksPayload = {
-        instagram: String(storedCore.instagram ?? storedProfile.instagram ?? storedCore.socialLinks?.instagram ?? storedProfile.socialLinks?.instagram ?? '').trim(),
-        youtube: String(storedCore.youtube ?? storedProfile.youtube ?? storedCore.socialLinks?.youtube ?? storedProfile.socialLinks?.youtube ?? '').trim(),
-        facebook: String(storedCore.facebook ?? storedProfile.facebook ?? storedCore.socialLinks?.facebook ?? storedProfile.socialLinks?.facebook ?? '').trim(),
-        website: String(storedCore.website ?? storedProfile.website ?? storedCore.socialLinks?.website ?? storedProfile.socialLinks?.website ?? '').trim(),
-        whatsapp: String(storedCore.whatsapp ?? storedProfile.whatsapp ?? storedCore.socialLinks?.whatsapp ?? storedProfile.socialLinks?.whatsapp ?? '').trim(),
-      };
-      const syncBody: any = {
-        email: effectiveLoginEmail,
-        userId: resolvedMbId || effectiveLoginEmail,
-        firebaseUid: uid,
-        userName: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || rawHandle),
-        name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || rawHandle),
-        username: rawHandle || undefined,
-        bio: isMasterAdmin
-          ? (storedCore.bio || storedProfile.bio || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO)
-          : (storedCore.bio ?? storedProfile.bio ?? ''),
-        socialLinks: socialLinksPayload,
-      };
-      if (validAvatar) {
-        syncBody.userAvatar = validAvatar;
-        syncBody.avatarUrl = validAvatar;
-      }
-      const profileMeBody: Record<string, any> = {
-        name: syncBody.name,
-        ...(rawHandle ? { username: rawHandle } : {}),
-        bio: syncBody.bio,
-        ...(validAvatar ? { avatarUrl: validAvatar } : {}),
-        socialLinks: socialLinksPayload,
-      };
-      const scopedSyncHeaders: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-api-key': returnedApiKey || MASTI_API_KEY,
-        'x-user-id': resolvedMbId || effectiveLoginEmail || uid,
-        ...(effectiveBearerToken ? { Authorization: `Bearer ${effectiveBearerToken}` } : {}),
-      };
-
-      const sendWithUsernameFallback = async (
-        pathOrUrl: string,
-        method: 'POST' | 'PUT',
-        payload: Record<string, any>,
-      ) => {
-        const firstRes = await mastiFetch(pathOrUrl, {
-          method,
-          extraHeaders: scopedSyncHeaders,
-          body: JSON.stringify(payload),
-        }).catch(() => null);
-        if (!firstRes) return null;
-        const firstData = await firstRes.json().catch(() => null);
-        if (
-          !firstRes.ok &&
-          (firstRes.status === 400 || firstRes.status === 409) &&
-          payload.username &&
-          /username|taken/i.test(String(firstData?.error || firstData?.message || ''))
-        ) {
-          const retryPayload = { ...payload };
-          delete retryPayload.username;
-          const retryRes = await mastiFetch(pathOrUrl, {
-            method,
-            extraHeaders: scopedSyncHeaders,
-            body: JSON.stringify(retryPayload),
-          }).catch(() => null);
-          return retryRes ? await retryRes.json().catch(() => null) : null;
-        }
-        return firstData;
-      };
-
-      // Only call PUT /api/videos/social/profile/me when authenticated with a per-user token (or admin),
-      // never without Authorization where the backend would fall back to Admin usr_78a10e06.
-      const shouldCallProfileMe = Boolean(effectiveBearerToken || isMasterAdmin);
-      const [socialSyncData, profileMeData] = await Promise.all([
-        sendWithUsernameFallback(mastiEndpoints.auth.userSync, 'POST', syncBody),
-        shouldCallProfileMe
-          ? sendWithUsernameFallback(mastiEndpoints.auth.profileMe, 'PUT', profileMeBody)
-          : Promise.resolve(null),
-      ]);
-
-      const extractMatchingUser = (respUser: any) => {
-        if (!respUser || typeof respUser !== 'object') return null;
-        const uEmail = String(respUser.email || '').trim().toLowerCase();
-        const uIsAdmin = isMasterCreatorAdminIdentity(respUser.id, uEmail, respUser.username);
-        if (uIsAdmin !== isMasterAdmin) return null;
-        if (!isMasterAdmin && hasRealLoginEmail && uEmail && uEmail !== effectiveLoginEmail) return null;
-        return respUser;
-      };
-
-      const profileMeUser = extractMatchingUser(
-        profileMeData?.user || profileMeData?.data?.user || null,
-      );
-      const socialUser = extractMatchingUser(
-        socialSyncData?.data?.user || socialSyncData?.user || null,
-      );
-      const syncedRemoteUser = profileMeUser || socialUser || null;
-      const syncedRemoteId = String(syncedRemoteUser?.id || '').trim();
-      const syncedRemoteToken = String(
-        (profileMeUser ? profileMeData?.token : '') ||
-          (socialUser ? socialSyncData?.token || socialSyncData?.data?.token : '') ||
-          '',
-      ).trim();
-      const syncedRemoteApiKey = String(
-        syncedRemoteUser?.apiKey ||
-          (profileMeUser ? profileMeData?.apiKey : '') ||
-          (socialUser ? socialSyncData?.apiKey : '') ||
-          '',
-      ).trim();
-
-      if (!isMasterAdmin && syncedRemoteId) resolvedMbId = syncedRemoteId;
-      if (syncedRemoteToken) returnedToken = syncedRemoteToken;
-      if (syncedRemoteApiKey) returnedApiKey = syncedRemoteApiKey;
-      effectiveBearerToken = returnedToken || effectiveBearerToken;
-
-      if (syncedRemoteId || syncedRemoteToken || syncedRemoteApiKey) {
-        persistMastiAuthStorage({
-          token: effectiveBearerToken || undefined,
-          user: syncedRemoteUser || undefined,
-          apiKey: returnedApiKey || undefined,
-        });
-        saveMastiBaseUserSession(
-          {
-            uid,
-            email: effectiveLoginEmail,
-            mastiBaseUserId: resolvedMbId,
-            userId: resolvedHandle,
-          },
-          {
-            uid,
-            email: effectiveLoginEmail,
-            mastiBaseUserId: resolvedMbId,
-            userId: resolvedMbId,
-            token: effectiveBearerToken,
-            apiKey: returnedApiKey,
-            userName: resolvedName,
-          },
-        );
-        if (!currentUser?.uid || currentUser.uid === uid) {
-          setMastiBaseActiveUser({
-            uid,
-            email: effectiveLoginEmail || undefined,
-            name: resolvedName,
-            userId: resolvedHandle || undefined,
-            mastiBaseUserId: resolvedMbId || undefined,
-            token: effectiveBearerToken || undefined,
-            apiKey: returnedApiKey || undefined,
-          });
-        }
-      }
-    }
-
     const finalSyncedAvatar = normalizeAuthAvatarCandidate(
-      validAvatar || loginJson?.user?.avatarUrl || '',
+      remoteMbAvatar || validLocalAvatar || loginJson?.user?.avatarUrl || validAvatar || '',
       isMasterAdmin,
     );
+    const recoveredName = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+      : String(loginJson?.user?.name || resolvedName || '').trim();
+    const recoveredUsername = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_USERNAME
+      : String(loginJson?.user?.username || rawHandle || '').trim().replace(/^@+/, '');
+    const recoveredHandle = recoveredUsername ? `@${recoveredUsername}` : resolvedHandle;
+    const recoveredBio = String(loginJson?.user?.bio ?? loginJson?.data?.bio ?? '').trim();
+    const recoveredSocialLinks =
+      loginJson?.user?.socialLinks || loginJson?.data?.socialLinks || undefined;
+    const recoveredVerified = isMasterAdmin
+      ? true
+      : Boolean(loginJson?.user?.isVerified ?? loginJson?.data?.isVerified);
 
     if (resolvedMbId) {
       try {
         if (email) localStorage.setItem(`@masti_uid_map_${email}`, resolvedMbId);
         if (uid) {
-          if (finalSyncedAvatar && !rawLocalDp) {
+          if (finalSyncedAvatar && (!rawLocalDp || remoteMbAvatar)) {
             localStorage.setItem(`@masti_profile_dp_${uid}`, finalSyncedAvatar);
             if (!currentUser?.uid || currentUser.uid === uid) {
               localStorage.setItem('@masti_saved_profile_dp', finalSyncedAvatar);
@@ -730,8 +563,20 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
                 parsed.mastiBaseUserId = resolvedMbId;
                 changed = true;
               }
-              if (!parsed.profileImage && finalSyncedAvatar) {
+              if (finalSyncedAvatar && (!parsed.profileImage || remoteMbAvatar)) {
                 parsed.profileImage = finalSyncedAvatar;
+                changed = true;
+              }
+              if (recoveredBio && !parsed.bio) {
+                parsed.bio = recoveredBio;
+                changed = true;
+              }
+              if (recoveredSocialLinks && typeof recoveredSocialLinks === 'object') {
+                parsed.instagram = parsed.instagram || recoveredSocialLinks.instagram || '';
+                parsed.youtube = parsed.youtube || recoveredSocialLinks.youtube || '';
+                parsed.facebook = parsed.facebook || recoveredSocialLinks.facebook || '';
+                parsed.website = parsed.website || recoveredSocialLinks.website || '';
+                parsed.whatsapp = parsed.whatsapp || recoveredSocialLinks.whatsapp || '';
                 changed = true;
               }
               if (changed) {
@@ -747,9 +592,22 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
             accountId: uid,
             email: existingCore.email || effectiveLoginEmail,
             mastiBaseUserId: resolvedMbId,
-            ...(existingCore.userId ? {} : resolvedHandle ? { userId: resolvedHandle, username: resolvedHandle } : {}),
-            ...(existingCore.name && existingCore.name !== 'New User' ? {} : resolvedName ? { name: resolvedName } : {}),
-            ...(existingCore.profileImage ? {} : finalSyncedAvatar ? { profileImage: finalSyncedAvatar } : {}),
+            ...(existingCore.userId ? {} : recoveredHandle ? { userId: recoveredHandle, username: recoveredHandle } : {}),
+            ...(existingCore.name && existingCore.name !== 'New User' ? {} : recoveredName ? { name: recoveredName } : {}),
+            ...(finalSyncedAvatar && (!existingCore.profileImage || remoteMbAvatar)
+              ? { profileImage: finalSyncedAvatar }
+              : {}),
+            ...(existingCore.bio ? {} : recoveredBio ? { bio: recoveredBio } : {}),
+            ...(recoveredSocialLinks && typeof recoveredSocialLinks === 'object'
+              ? {
+                  instagram: existingCore.instagram || recoveredSocialLinks.instagram || '',
+                  youtube: existingCore.youtube || recoveredSocialLinks.youtube || '',
+                  facebook: existingCore.facebook || recoveredSocialLinks.facebook || '',
+                  website: existingCore.website || recoveredSocialLinks.website || '',
+                  whatsapp: existingCore.whatsapp || recoveredSocialLinks.whatsapp || '',
+                }
+              : {}),
+            ...(recoveredVerified ? { isVerified: true } : {}),
           };
           localStorage.setItem(coreKey, JSON.stringify(nextCore));
         }
@@ -760,9 +618,13 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
                 uid,
                 mastiBaseUserId: resolvedMbId,
                 email: effectiveLoginEmail,
-                userId: resolvedHandle,
-                name: resolvedName,
+                userId: recoveredHandle,
+                name: recoveredName,
                 avatarUrl: finalSyncedAvatar || undefined,
+                bio: recoveredBio || undefined,
+                socialLinks: recoveredSocialLinks,
+                isVerified: recoveredVerified,
+                loginData: loginJson?.data || undefined,
               },
             }),
           );
@@ -784,6 +646,26 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
   if (dedupeUid) syncInFlightByUid.set(dedupeUid, runSync);
   return runSync;
 }
+
+registerMastiReauthHandler(async () => {
+  if (hasExplicitLogoutFlag()) return null;
+  const fbUser = auth?.currentUser || currentUser;
+  if (!fbUser || isPasswordAccountUnverified(fbUser)) return null;
+  if (typeof (fbUser as any).getIdToken === 'function') {
+    await (fbUser as any).getIdToken(true).catch(() => '');
+  }
+  const synced = await syncUserWithMastiBase(fbUser).catch(() => null);
+  const headers = getMastiBaseAuthHeaders();
+  const token = String(
+    synced?.token ||
+      (headers['Authorization'] || '').replace(/^Bearer\s+/i, '') ||
+      '',
+  ).trim();
+  const userId = String(synced?.user?.id || headers['x-user-id'] || '').trim();
+  const apiKey = String(synced?.user?.apiKey || headers['x-api-key'] || '').trim();
+  if (!token && !userId) return null;
+  return { token, userId, apiKey };
+});
 
 let launchAuthVerifyInFlight: Promise<void> | null = null;
 let lastLaunchAuthVerifiedAt = 0;
@@ -843,7 +725,7 @@ export async function verifyAndRefreshMastiSessionOnLaunch(force = false): Promi
         return;
       }
 
-      const res = await mastiFetch(mastiEndpoints.auth.me, {
+      let res = await mastiFetch(mastiEndpoints.auth.me, {
         method: 'GET',
         omitContentType: true,
         extraHeaders: {
@@ -852,6 +734,17 @@ export async function verifyAndRefreshMastiSessionOnLaunch(force = false): Promi
           ...(saved.apiKey ? { 'x-api-key': saved.apiKey } : {}),
         },
       });
+      if (res.status === 404 || res.status === 405) {
+        res = await mastiFetch(mastiEndpoints.auth.profile, {
+          method: 'GET',
+          omitContentType: true,
+          extraHeaders: {
+            ...headers,
+            Authorization: `Bearer ${effectiveBearer}`,
+            ...(saved.apiKey ? { 'x-api-key': saved.apiKey } : {}),
+          },
+        });
+      }
 
       if (res.ok) {
         const data = await res.json().catch(() => null);
@@ -1500,6 +1393,13 @@ try {
   if (auth) {
     firebaseOnAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
+        if (isPasswordAccountUnverified(fbUser)) {
+          void signOut(auth).catch(() => {});
+          currentUser = null;
+          markAuthResolved();
+          notifyAuthListeners(null);
+          return;
+        }
         const appUser = toAppUser(fbUser);
         currentUser = appUser;
         persistSessionSnapshot(appUser);
@@ -1621,6 +1521,14 @@ export const onAuthStateChanged = (_auth: any, callback: (user: any) => void) =>
 
 export const signOutUser = async () => {
   const prevUser = appAuth.currentUser || currentUser;
+  let logoutBearer = '';
+  let logoutUserId = '';
+  try {
+    const authHdrs = getMastiBaseAuthHeaders();
+    logoutBearer = String(authHdrs['Authorization'] || '').trim();
+    logoutUserId = String(authHdrs['x-user-id'] || '').trim();
+  } catch {}
+
   try {
     const uid = String(prevUser?.uid || auth?.currentUser?.uid || '').trim();
     const email = String(prevUser?.email || auth?.currentUser?.email || '').trim().toLowerCase();
@@ -1646,6 +1554,24 @@ export const signOutUser = async () => {
       });
     }
   } catch {}
+
+  // Notify MastiBase logout endpoint using active Bearer token, then clear ONLY session tokens
+  // (never delete saved profile, DP, videos, followers, or wallet caches on logout)
+  try {
+    if (logoutBearer || logoutUserId) {
+      await mastiFetch(mastiEndpoints.auth.logout, {
+        method: 'POST',
+        timeoutMs: 2500,
+        skipReauth: true,
+        extraHeaders: {
+          ...(logoutBearer ? { Authorization: logoutBearer } : {}),
+          ...(logoutUserId ? { 'x-user-id': logoutUserId } : {}),
+        },
+        body: JSON.stringify({}),
+      }).catch(() => null);
+    }
+  } catch {}
+
   currentUser = null;
   silentGoogleAttempted = false;
   lastSyncAtByUid.clear();
@@ -1858,7 +1784,20 @@ export const signInWithEmail = async (emailOrUser: string, pass: string) => {
     if (!auth) throw new Error('Firebase Auth unavailable');
     const cleanInput = String(emailOrUser || '').trim();
     const email = cleanInput.includes('@') ? cleanInput : `${cleanInput.toLowerCase()}@masti.in`;
-    const fbUser = (await signInWithEmailAndPassword(auth, email, pass)).user;
+    let fbUser = (await signInWithEmailAndPassword(auth, email, pass)).user;
+    if (!fbUser.emailVerified && isPasswordAccountUnverified(fbUser)) {
+      await reload(fbUser).catch(() => {});
+      fbUser = auth.currentUser || fbUser;
+      if (!fbUser.emailVerified) {
+        await sendEmailVerification(fbUser).catch(() => {});
+        await signOut(auth).catch(() => {});
+        return {
+          success: false,
+          needsEmailVerification: true,
+          error: 'Please verify your email in Firebase first. A verification link has been sent to your email.',
+        };
+      }
+    }
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
     persistSessionSnapshot(appUser);
@@ -1883,12 +1822,16 @@ export const signUpWithEmail = async (emailInput: string, pass: string) => {
     const cred = await createUserWithEmailAndPassword(auth, email, pass);
     const fbUser = cred.user;
     markFreshSignupUid(fbUser.uid);
-    const appUser = toAppUser(fbUser, true);
-    currentUser = appUser;
-    persistSessionSnapshot(appUser);
-    notifyAuthListeners(appUser, true);
-    void syncUserWithMastiBase(fbUser);
-    return { success: true, user: appUser, isNewUser: true };
+    await sendEmailVerification(fbUser).catch(() => {});
+    await signOut(auth).catch(() => {});
+    currentUser = null;
+    notifyAuthListeners(null, true);
+    return {
+      success: false,
+      needsEmailVerification: true,
+      message: 'Verification link sent to your email. Please verify your email first, then log in.',
+      error: 'Verification link sent to your email. Please verify your email first, then log in.',
+    };
   } catch (err: any) {
     console.warn('[Firebase Auth] signUpWithEmail error:', err);
     return {

@@ -77,8 +77,6 @@ import {
   deleteMastiBaseComment,
   pinMastiBaseComment,
   likeMastiBaseComment,
-  saveLocalCommentLikeState,
-  migrateLocalCommentLikeId,
   filterOutDeletedCommentsForVideo,
   sortCommentsWithPinnedFirst,
   isLocalCommentsAuthoritative,
@@ -89,7 +87,6 @@ import {
   deleteMastiBaseVideo,
   reportMastiBaseVideo,
   getMastiBaseFeed,
-  getCachedMastiBaseFeedSync,
   getMastiBaseComments,
   getMastiBaseBookmarks,
   getMastiBaseAdsConfig,
@@ -106,8 +103,6 @@ import {
   setMastiBaseActiveUser,
   getMastiBaseAuthHeaders,
   patchCachedMastiBaseFeedSocial,
-  getUserSocialCache,
-  saveUserSocialCache,
   normalizeMastiBaseActionResponse,
   followMastiBaseCreator,
   markMastiBaseNotificationRead,
@@ -117,7 +112,6 @@ import {
   normalizeMastiMediaUrl,
   requestMastiBasePayout,
   extractMastiBasePayoutStatus,
-  createMastiBaseNotification,
   getLocalReadNotificationIds,
   getMastiBaseProfile,
   getMastiBaseFollowers,
@@ -167,26 +161,20 @@ import {
 } from '../lib/videoLinkCta';
 import {
   collectNotificationIds,
-  createIsolatedNotification,
   dedupeNotificationsSemantic,
   deliverVerificationAwardNotice,
   deliverMonetizationAwardNotice,
   deliverPayoutStatusNotice,
-  deliverFirstTimeWelcomeNotice,
   doesNotificationTargetAliases,
-  hasReceivedFirstTimeWelcomeNotice,
-  markFirstTimeWelcomeNoticeSent,
   dismissUserNotifications,
   extractNotificationActorTokens,
   extractNotificationRecipientTokens,
   fetchUserNotifications,
-  getCachedUserNotificationsSync,
   isNotificationDismissed,
   isValidRealNotificationActor,
   markUserNotificationsAsRead,
   notificationsMatchForDismissal,
   notificationsMatchSemantically,
-  saveUserNotificationsCacheSync,
   subscribeToNotificationStream,
 } from '../lib/notifications';
 import SwipeableInboxRow from '../components/SwipeableInboxRow';
@@ -881,144 +869,15 @@ const resolveAccountProfileAliasesSync = (
 };
 
 const readCachedInboxNotificationsSync = (
-  accountUid?: string | null,
-  extraAliases: Array<string | null | undefined> = [],
-): any[] => {
-  if (typeof localStorage === 'undefined') return [];
-  const cleanUid = String(accountUid ?? '').trim();
-  if (!cleanUid || cleanUid === 'local_user') return [];
-  const resolvedAliases = resolveAccountProfileAliasesSync(cleanUid, undefined, extraAliases);
-  const normAccountSet = new Set(
-    [cleanUid, ...resolvedAliases]
-      .filter(Boolean)
-      .flatMap((v) => {
-        const norm = String(v).trim().replace(/^@+/, '').toLowerCase();
-        if (!norm || norm === 'local_user' || norm === 'user' || norm === 'newuser') return [];
-        const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
-        return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
-      }),
-  );
-  if (normAccountSet.size === 0) return [];
-
-  const candidates: any[] = [];
-  const storageKeys = new Set<string>();
-  storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${cleanUid}`);
-  resolvedAliases.forEach((alias) => {
-    const clean = String(alias).trim();
-    if (clean.includes('@') || clean.startsWith('usr_') || clean.length >= 20) {
-      storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${clean}`);
-      storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${clean.toLowerCase()}`);
-    }
-  });
-
-  storageKeys.forEach((storageKey) => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-      const validForAccount: any[] = [];
-      parsed.forEach((item) => {
-        if (!item || typeof item !== 'object') return;
-        if (isNotificationDismissed(item) || !doesNotificationTargetAliases(item, normAccountSet)) {
-          return;
-        }
-        validForAccount.push(item);
-        candidates.push(item);
-      });
-      if (validForAccount.length !== parsed.length) {
-        localStorage.setItem(storageKey, JSON.stringify(validForAccount));
-      }
-    } catch {}
-  });
-
-  if (resolvedAliases.length > 0) {
-    try {
-      getCachedUserNotificationsSync(resolvedAliases).forEach((item) => {
-        if (doesNotificationTargetAliases(item, normAccountSet)) {
-          candidates.push(item);
-        }
-      });
-    } catch {}
-  }
-
-  return mergeInboxNotifications(candidates, []).slice(0, MAX_PERSISTED_INBOX_NOTIFICATIONS);
-};
+  _accountUid?: string | null,
+  _extraAliases: Array<string | null | undefined> = [],
+): any[] => [];
 
 const writeCachedInboxNotificationsSync = (
-  accountUid: string | null | undefined,
-  notifications: any[],
-  aliases: Array<string | null | undefined> = [],
-) => {
-  const cleanUid = String(accountUid ?? '').trim();
-  if (!cleanUid || cleanUid === 'local_user' || !Array.isArray(notifications)) return;
-  const resolvedAliases = resolveAccountProfileAliasesSync(cleanUid, undefined, aliases);
-  const normAccountSet = new Set(
-    [cleanUid, ...resolvedAliases]
-      .filter(Boolean)
-      .flatMap((v) => {
-        const norm = String(v).trim().replace(/^@+/, '').toLowerCase();
-        if (!norm || norm === 'local_user' || norm === 'user' || norm === 'newuser') return [];
-        const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
-        return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
-      }),
-  );
-  if (normAccountSet.size === 0) return;
-
-  const trimDataUrl = (val: unknown) => {
-    const s = String(val ?? '');
-    return s.startsWith('data:') && s.length > 2048 ? '' : s;
-  };
-  const safeList = dedupeNotificationsSemantic(
-    notifications.filter(
-      (n) => n && !isNotificationDismissed(n) && doesNotificationTargetAliases(n, normAccountSet),
-    ),
-  )
-    .slice(0, MAX_PERSISTED_INBOX_NOTIFICATIONS)
-    .map((n) => ({
-      ...n,
-      senderAvatar: trimDataUrl(n.senderAvatar),
-      fromProfilePic: trimDataUrl(n.fromProfilePic),
-      avatar: trimDataUrl(n.avatar),
-      profilePic: trimDataUrl(n.profilePic),
-      videoThumbnail: trimDataUrl(n.videoThumbnail),
-    }));
-
-  const cleanAliases = Array.from(
-    new Set(
-      [cleanUid, ...resolvedAliases]
-        .map((v) => String(v ?? '').trim())
-        .filter((v) => Boolean(v) && v !== 'local_user'),
-    ),
-  );
-  const storageKeys = new Set<string>([`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${cleanUid}`]);
-  cleanAliases.forEach((alias) => {
-    if (alias.includes('@') || alias.startsWith('usr_') || alias.length >= 20) {
-      storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${alias}`);
-      storageKeys.add(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${alias.toLowerCase()}`);
-    }
-  });
-  const caps = [MAX_PERSISTED_INBOX_NOTIFICATIONS, 120, 50];
-  let serialized = '[]';
-  for (const cap of caps) {
-    try {
-      serialized = JSON.stringify(safeList.slice(0, cap));
-      if (typeof localStorage !== 'undefined') {
-        storageKeys.forEach((sk) => {
-          try {
-            localStorage.setItem(sk, serialized);
-          } catch {}
-        });
-      }
-      break;
-    } catch {}
-  }
-  AsyncStorage.setItem(`${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${cleanUid}`, serialized).catch(() => {});
-
-  if (cleanAliases.length > 0) {
-    saveUserNotificationsCacheSync(cleanAliases, safeList);
-  }
-};
+  _accountUid: string | null | undefined,
+  _notifications: any[],
+  _aliases: Array<string | null | undefined> = [],
+) => {};
 
 const readInitialInboxBootSnapshotSync = () => {
   const cur = appAuth.currentUser;
@@ -1032,13 +891,11 @@ const readInitialInboxBootSnapshotSync = () => {
     };
   }
   const aliases = resolveAccountProfileAliasesSync(cur?.uid, cur?.email);
-  const notifs = readCachedInboxNotificationsSync(accountUid, aliases);
-  const unread = getUnreadNotificationCounts(notifs, aliases).total;
   return {
     accountUid,
     aliases,
-    notifs,
-    unread,
+    notifs: [] as any[],
+    unread: 0,
   };
 };
 
@@ -4925,7 +4782,7 @@ export default function App() {
       });
       (initialInboxBootRef.current?.notifs || []).forEach((n: any) => {
         const name = n?.fromUserName || n?.senderName;
-        const pic = n?.fromProfilePic || n?.senderAvatar || n?.avatar || n?.profilePic || '';
+        const pic = n?.actorAvatar || n?.fromProfilePic || n?.senderAvatar || n?.avatar || n?.profilePic || '';
         if (!name && !pic) return;
         [n?.actorId, n?.senderId, n?.fromUserId]
           .map((v) => String(v ?? '').trim().replace(/^@+(?=[^@]+$)/, '').toLowerCase())
@@ -5845,71 +5702,13 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
 
   const likeStorageHydratedRef = useRef(false);
 
-  // ── Persist likedVideos & savedVideos — strictly per authenticated user (never guest/global) ──
-  useEffect(() => {
-    if (!likeStorageHydratedRef.current) return;
-    const activeUid = appAuth.currentUser?.uid;
-    if (!activeUid || hydratedProfileUidRef.current !== activeUid) return;
-    const uid =
-      appAuth.currentUser?.email?.trim().toLowerCase() ||
-      activeUid;
-    AsyncStorage.setItem(`@masti_liked_videos_${uid}`, JSON.stringify(likedVideos)).catch(() => {});
-    try {
-      localStorage.setItem(`@masti_liked_videos_${uid}`, JSON.stringify(likedVideos));
-    } catch {}
-  }, [likedVideos]);
-
-  useEffect(() => {
-    if (!likeStorageHydratedRef.current) return;
-    const activeUid = appAuth.currentUser?.uid;
-    if (!activeUid || hydratedProfileUidRef.current !== activeUid) return;
-    const uid =
-      appAuth.currentUser?.email?.trim().toLowerCase() ||
-      activeUid;
-    AsyncStorage.setItem(`@masti_saved_videos_${uid}`, JSON.stringify(savedVideos)).catch(() => {});
-    try {
-      localStorage.setItem(`@masti_saved_videos_${uid}`, JSON.stringify(savedVideos));
-    } catch {}
-  }, [savedVideos]);
-
   useEffect(() => {
     try {
-      // Remove any legacy shared guest/global like & save caches that leaked red hearts when logged out
       localStorage.removeItem('@masti_liked_videos_guest');
       localStorage.removeItem('@masti_liked_videos_global');
       localStorage.removeItem('@masti_saved_videos_guest');
       localStorage.removeItem('@masti_saved_videos_global');
       localStorage.removeItem('@masti_social_guest');
-
-      const activeUid = appAuth.currentUser?.uid;
-      if (activeUid) {
-        const uid =
-          appAuth.currentUser?.email?.trim().toLowerCase() ||
-          activeUid;
-        const storedLikes = localStorage.getItem(`@masti_liked_videos_${uid}`);
-        if (storedLikes) {
-          const parsed = JSON.parse(storedLikes);
-          if (parsed && typeof parsed === 'object') {
-            setLikedVideos(prev => ({ ...parsed, ...prev }));
-          }
-        }
-        const storedSaves = localStorage.getItem(`@masti_saved_videos_${uid}`);
-        if (storedSaves) {
-          const parsed = JSON.parse(storedSaves);
-          if (parsed && typeof parsed === 'object') {
-            setSavedVideos(prev => ({ ...parsed, ...prev }));
-          }
-        }
-        const socialCache = getUserSocialCache(uid);
-        if (socialCache) {
-          if (socialCache.liked && Object.keys(socialCache.liked).length > 0) {
-            setLikedVideos(prev => ({ ...socialCache.liked, ...prev }));
-          }
-          if (socialCache.saved && Object.keys(socialCache.saved).length > 0) {
-            setSavedVideos(prev => ({ ...socialCache.saved, ...prev }));
-          }
-        }
-      }
     } catch {}
     likeStorageHydratedRef.current = true;
   }, []);
@@ -6129,15 +5928,18 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     );
     const liveMbId = String(currentIdentityRef.current?.mastiBaseUserId || '').trim();
     const validLiveMbId = liveMbId && liveMbId !== 'usr_anonymous' ? liveMbId : '';
+    const headerUserId = String(getMastiBaseAuthHeaders()['x-user-id'] || '').trim();
+    const validHeaderMbId = headerUserId && headerUserId !== 'usr_anonymous' ? headerUserId : '';
     const cachedUsrId = getCachedMastiBaseAliases([
       curUser.uid,
       email,
       currentIdentityRef.current?.userId,
     ]).find((a) => a.startsWith('usr_') && a !== 'usr_anonymous');
     return (
-      (hasRealEmail ? email : '') ||
       validLiveMbId ||
+      validHeaderMbId ||
       cachedUsrId ||
+      (hasRealEmail ? email : '') ||
       email ||
       curUser.uid ||
       ''
@@ -6158,26 +5960,11 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       for (const k of aliases) {
         if (typeof likedMap[k] === 'boolean') return likedMap[k];
       }
-      const actorId = getLikeActorId();
-      if (actorId) {
-        const userSocial = getUserSocialCache(actorId);
-        for (const k of aliases) {
-          if (typeof userSocial.liked?.[k] === 'boolean') return userSocial.liked[k];
-        }
-      }
-      const isViewerAdmin = isMasterCreatorAdminIdentity(
-        appAuth.currentUser?.uid,
-        appAuth.currentUser?.email,
-        currentIdentityRef.current?.mastiBaseUserId,
-        currentIdentityRef.current?.userId,
-      );
-      if (isViewerAdmin) {
-        if (typeof item.social?.isLiked === 'boolean') return item.social.isLiked;
-        if (typeof item.isLiked === 'boolean') return item.isLiked;
-      }
+      if (typeof item.social?.isLiked === 'boolean') return item.social.isLiked;
+      if (typeof item.isLiked === 'boolean') return item.isLiked;
       return false;
     },
-    [getLikeActorId, getLikeIdAliases],
+    [getLikeIdAliases],
   );
 
   const resolveVideoLikeCount = useCallback(
@@ -6224,18 +6011,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           }
         }
       }
-      try {
-        const raw = localStorage.getItem(`@masti_comments_${cleanId}`);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            const cleanLocal = filterOutDeletedCommentsForVideo(cleanId, parsed);
-            if (isLoadedFromServer || cleanLocal.length > 0) {
-              return cleanLocal.length;
-            }
-          }
-        }
-      } catch {}
       return remoteC;
     },
     [getLikeIdAliases, videoComments],
@@ -6312,7 +6087,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           chunk.map(async (vidItem) => {
             const cid = String(vidItem?.id ?? '').trim().replace(/^db-/, '');
             if (!cid) return null;
-            const list = await getMastiBaseComments(cid).catch(() => null);
+            const list = await getMastiBaseComments(cid, getLikeActorId() || undefined).catch(() => null);
             if (!Array.isArray(list)) return null;
             const cleanComments = filterOutDeletedCommentsForVideo(cid, list);
             return { vid: vidItem.id, cleanId: cid, cleanComments, aliases: getLikeIdAliases(vidItem.id) };
@@ -6411,51 +6186,14 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       for (const k of aliases) {
         if (typeof savedMap[k] === 'boolean') return savedMap[k];
       }
-      const actorId = getLikeActorId();
-      if (actorId) {
-        const userSocial = getUserSocialCache(actorId);
-        for (const k of aliases) {
-          if (typeof userSocial.saved?.[k] === 'boolean') return userSocial.saved[k];
-        }
-      }
-      const isViewerAdmin = isMasterCreatorAdminIdentity(
-        appAuth.currentUser?.uid,
-        appAuth.currentUser?.email,
-        currentIdentityRef.current?.mastiBaseUserId,
-        currentIdentityRef.current?.userId,
-      );
-      if (isViewerAdmin) {
-        if (typeof item.social?.isBookmarked === 'boolean') return item.social.isBookmarked;
-        if (typeof item.social?.isSaved === 'boolean') return item.social.isSaved;
-        if (typeof item.isSaved === 'boolean') return item.isSaved;
-        if (typeof item.isBookmarked === 'boolean') return item.isBookmarked;
-      }
+      if (typeof item.social?.isBookmarked === 'boolean') return item.social.isBookmarked;
+      if (typeof item.social?.isSaved === 'boolean') return item.social.isSaved;
+      if (typeof item.isSaved === 'boolean') return item.isSaved;
+      if (typeof item.isBookmarked === 'boolean') return item.isBookmarked;
       return false;
     },
-    [getLikeActorId, getLikeIdAliases, savedVideos],
+    [getLikeIdAliases, savedVideos],
   );
-
-  // MastiBase owns social interaction counts; local AsyncStorage only caches recent UI state.
-
-  // The local interaction document is a fallback for comments and view counts.
-  // MastiBash owns like, save, share, and follow state and counts.
-  useEffect(() => {
-    const uid = hydratedProfileUidRef.current;
-    if (!interactionStorageLoadedRef.current || !uid) return;
-    AsyncStorage.setItem(`@masti_video_comments_${uid}`, JSON.stringify(videoComments)).catch(() => {});
-  }, [videoComments]);
-
-  useEffect(() => {
-    const uid = hydratedProfileUidRef.current;
-    if (!interactionStorageLoadedRef.current || !uid) return;
-    AsyncStorage.setItem(`@masti_video_share_counts_${uid}`, JSON.stringify(shareCounts)).catch(() => {});
-  }, [shareCounts]);
-
-  useEffect(() => {
-    const uid = hydratedProfileUidRef.current;
-    if (!interactionStorageLoadedRef.current || !uid) return;
-    AsyncStorage.setItem(`@masti_video_save_counts_${uid}`, JSON.stringify(saveCounts)).catch(() => {});
-  }, [saveCounts]);
 
   const viewCountsRef = useRef<Record<string, number>>(viewCounts);
   viewCountsRef.current = viewCounts;
@@ -6475,16 +6213,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     const aliases = getLikeIdAliases(videoId);
     const cleanTargetId = String(videoId ?? '').trim().replace(/^db-/, '');
     if (cleanTargetId) recentlySharedAtRef.current[cleanTargetId] = Date.now();
-    let baseCount = 0;
-    for (const k of aliases) {
-      const existing = mastiBaseCount(shareCountsRef.current[k]);
-      if (existing !== undefined) {
-        baseCount = existing;
-        break;
-      }
-    }
     const remoteCount = mastiBaseCount(authoritativeCount);
-    const nextCount = remoteCount !== undefined ? remoteCount : baseCount + 1;
+    if (remoteCount === undefined) return;
+    const nextCount = remoteCount;
 
     setShareCounts(prev => {
       const next = { ...prev };
@@ -6540,39 +6271,35 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     const aliases = getLikeIdAliases(videoId);
     const cleanTargetId = String(videoId ?? '').trim().replace(/^db-/, '');
     if (cleanTargetId) recentlySavedAtRef.current[cleanTargetId] = Date.now();
-    let baseSave = 0;
-    for (const k of aliases) {
-      const existing = mastiBaseCount(saveCountsRef.current[k]);
-      if (existing !== undefined) {
-        baseSave = existing;
-        break;
-      }
-    }
     const nextSaved = desiredSaved;
-    const nextCount = mastiBaseCount(authoritativeCount) ??
-      Math.max(0, baseSave + (nextSaved ? 1 : -1));
+    const nextCount = mastiBaseCount(authoritativeCount);
 
     setSavedVideos(prev => {
       const next = { ...prev };
       aliases.forEach((k) => { next[k] = nextSaved; });
       return next;
     });
-    setSaveCounts(prev => {
-      const next = { ...prev };
-      aliases.forEach((k) => { next[k] = nextCount; });
-      saveCountsRef.current = next;
-      return next;
-    });
+    if (nextCount !== undefined) {
+      setSaveCounts(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = nextCount; });
+        saveCountsRef.current = next;
+        return next;
+      });
+    }
     setVideos(prev => prev.map(video => {
       const vClean = String(video?.id ?? '').trim().replace(/^db-/, '');
       if (video.id === videoId || (cleanTargetId && vClean === cleanTargetId)) {
         return {
           ...video,
-          saves: nextCount,
-          savesCount: nextCount,
+          ...(nextCount !== undefined ? { saves: nextCount, savesCount: nextCount } : {}),
           isSaved: nextSaved,
           isBookmarked: nextSaved,
-          social: { ...(video.social || {}), saves: nextCount, isBookmarked: nextSaved },
+          social: {
+            ...(video.social || {}),
+            ...(nextCount !== undefined ? { saves: nextCount } : {}),
+            isBookmarked: nextSaved,
+          },
         };
       }
       return video;
@@ -6619,7 +6346,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     return { liked: nextLiked, count: nextCount };
   }, [getLikeIdAliases]);
 
-  const incrementViewLive = useCallback(async (videoId: any, fallbackCount = 0, durationSec?: number) => {
+  const incrementViewLive = useCallback(async (videoId: any, _fallbackCount = 0, durationSec?: number) => {
     const normalizedVideoId = String(videoId ?? '');
     if (!normalizedVideoId || viewedVideoIdsRef.current[normalizedVideoId]) return;
     viewedVideoIdsRef.current[normalizedVideoId] = true;
@@ -6629,6 +6356,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     const activeEmail = curUser?.email?.trim().toLowerCase() || '';
     const activeViewerId =
       currentIdentityRef.current?.mastiBaseUserId ||
+      getMastiBaseAuthHeaders()['x-user-id'] ||
       activeEmail ||
       curUser?.uid ||
       '';
@@ -6638,7 +6366,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       activeEmail ||
       '';
 
-    const optimisticCount = Math.max(0, Number(fallbackCount) || 0) + 1;
     try {
       const remoteViewRes = cleanMediaId
         ? await recordMastiBaseVideoView({
@@ -6655,9 +6382,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         remoteViewRes && !remoteViewRes.fromFallback && typeof remoteViewRes.viewsCount === 'number'
           ? remoteViewRes.viewsCount
           : undefined;
-      const confirmedViewsCount = remoteViewsCount ?? optimisticCount;
+      if (remoteViewsCount === undefined) return;
+      const confirmedViewsCount = remoteViewsCount;
 
-      if (cleanMediaId && remoteViewsCount !== undefined) {
+      if (cleanMediaId) {
         patchCachedMastiBaseFeedSocial(cleanMediaId, { views: confirmedViewsCount });
       }
       setViewCounts(prev => ({ ...prev, [normalizedVideoId]: confirmedViewsCount }));
@@ -7128,7 +6856,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', handleInactive);
-      window.addEventListener('blur', handleInactive);
       window.addEventListener('focus', handleActive);
     }
     const appStateSub = AppState.addEventListener('change', (nextState) => {
@@ -7140,7 +6867,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('pagehide', handleInactive);
-        window.removeEventListener('blur', handleInactive);
         window.removeEventListener('focus', handleActive);
       }
       appStateSub.remove();
@@ -7645,12 +7371,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           });
           if (changed) {
             likedVideosRef.current = next;
-            const cacheActor = getLikeActorId();
-            if (cacheActor) {
-              const cache = getUserSocialCache(cacheActor);
-              cache.liked = { ...(cache.liked || {}), ...next };
-              saveUserSocialCache(cacheActor, cache);
-            }
           }
           return changed ? next : prev;
         });
@@ -7687,14 +7407,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
               changed = true;
             }
           });
-          if (changed) {
-            const cacheActor = getLikeActorId();
-            if (cacheActor) {
-              const cache = getUserSocialCache(cacheActor);
-              cache.saved = { ...(cache.saved || {}), ...next };
-              saveUserSocialCache(cacheActor, cache);
-            }
-          }
           return changed ? next : prev;
         });
       }
@@ -9282,7 +8994,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     currentChatOwnerIds.join(','),
     showChatScreen,
   ]);
-  const [backendVideos, setBackendVideos] = useState<any[]>(() => getCachedMastiBaseFeedSync());
+  const [backendVideos, setBackendVideos] = useState<any[]>([]);
   const [followingBackendVideos, setFollowingBackendVideos] = useState<any[] | null>(null);
   const [adsConfig, setAdsConfig] = useState<MastiBaseAdsConfig | null>(null);
   const remoteTheme = adsConfig?.theme;
@@ -9774,7 +9486,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       const followingFeedPromise = viewerId
         ? getMastiBaseFeed(1, 24, viewerId, 'following').catch(() => null)
         : Promise.resolve(null);
-      let feedResult = await getMastiBaseFeed(1, 24, viewerId, 'for_you');
+      const feedResult = await getMastiBaseFeed(1, 24, viewerId, 'for_you');
       void followingFeedPromise.then((fRes: any) => {
         if (fRes && !fRes.fromCache) {
           const fList = Array.isArray(fRes) ? fRes : (Array.isArray(fRes?.videos) ? fRes.videos : []);
@@ -9783,56 +9495,18 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           setFollowingBackendVideos(null);
         }
       });
-      let cameFromCache = Boolean((feedResult as any)?.fromCache);
-      let fetchedVideos: any[] = Array.isArray(feedResult)
+      const fetchedVideos: any[] = Array.isArray(feedResult)
         ? feedResult
         : (Array.isArray((feedResult as any)?.videos) ? (feedResult as any).videos : []);
-      if (cameFromCache) {
-        if (fetchedVideos.length > 0) {
-          setBackendVideos(fetchedVideos);
-          liveFeedLoadedRef.current = true;
-          setIsLiveFeedLoaded(true);
-          setFeedLoadError(null);
-          // Immediately return cached feed and probe network asynchronously without blocking PTR/UI
-          void checkMastiBaseReachable().then((reachable) => {
-            feedConnectivityRef.current = reachable ? 'online' : 'offline';
-            setFeedConnectivity(reachable ? 'online' : 'offline');
-            if (reachable) {
-              void getMastiBaseFeed(1, 24, viewerId).then((retryResult) => {
-                if (retryResult && !(retryResult as any)?.fromCache) {
-                  const freshVids = Array.isArray(retryResult)
-                    ? retryResult
-                    : (Array.isArray((retryResult as any)?.videos) ? (retryResult as any).videos : []);
-                  if (freshVids.length > 0) {
-                    setBackendVideos(freshVids);
-                    setLiveFeedSyncEpoch((n) => n + 1);
-                  }
-                }
-              }).catch(() => {});
-            }
-          }).catch(() => {});
-          return { isError: false };
-        }
+      if ((feedResult as any)?.fromCache && fetchedVideos.length === 0) {
         const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
         const reachable = browserOnline ? await checkMastiBaseReachable() : false;
-        if (reachable) {
-          feedConnectivityRef.current = 'online';
-          setFeedConnectivity('online');
-          const retryResult = await getMastiBaseFeed(1, 24, viewerId);
-          if (retryResult && !(retryResult as any)?.fromCache) {
-            feedResult = retryResult;
-            cameFromCache = false;
-            fetchedVideos = Array.isArray(retryResult)
-              ? retryResult
-              : (Array.isArray((retryResult as any)?.videos) ? (retryResult as any).videos : []);
-          } else {
-            return { isError: true };
-          }
-        } else {
-          feedConnectivityRef.current = 'offline';
-          setFeedConnectivity('offline');
-          return { isError: true };
+        feedConnectivityRef.current = reachable ? 'online' : 'offline';
+        setFeedConnectivity(reachable ? 'online' : 'offline');
+        if (!reachable) {
+          setFeedLoadError('Videos could not be loaded');
         }
+        return { isError: true };
       }
       liveFeedLoadedRef.current = true;
       liveFeedHasMoreRef.current = Boolean((feedResult as any)?.hasMore);
@@ -9945,8 +9619,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       } else {
         setLikedVideos((previous) => {
           const next = { ...previous };
-          const userKey = getLikeActorId();
-          const userSocial = userKey ? getUserSocialCache(userKey) : { liked: {} };
           fetchedVideos.forEach((video) => {
             const vId = String(video.id);
             const cleanId = vId.replace(/^db-/, '');
@@ -9966,14 +9638,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
               for (const k of aliases) {
                 if (typeof previous[k] === 'boolean') {
                   resolved = previous[k];
-                  break;
-                }
-              }
-            }
-            if (resolved === undefined) {
-              for (const k of aliases) {
-                if (typeof userSocial.liked?.[k] === 'boolean') {
-                  resolved = userSocial.liked[k];
                   break;
                 }
               }
@@ -10016,8 +9680,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       if (activeUid) {
         setSavedVideos((previous) => {
           const next = { ...previous };
-          const userKey = getLikeActorId();
-          const userSocial = userKey ? getUserSocialCache(userKey) : { saved: {} };
           const setSavedAliases = (rawId: string, val: boolean) => {
             const clean = String(rawId || '').replace(/^db-/, '');
             if (rawId) next[rawId] = val;
@@ -10048,10 +9710,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
             } else if (
               previous[vId] ||
               previous[clean] ||
-              previous[`db-${clean}`] ||
-              userSocial.saved?.[vId] ||
-              userSocial.saved?.[clean] ||
-              userSocial.saved?.[`db-${clean}`]
+              previous[`db-${clean}`]
             ) {
               setSavedAliases(vId, true);
             }
@@ -10126,12 +9785,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
             });
             if (changed) {
               likedVideosRef.current = next;
-              const userKey = getLikeActorId();
-              if (userKey) {
-                const cache = getUserSocialCache(userKey);
-                cache.liked = { ...(cache.liked || {}), ...next };
-                saveUserSocialCache(userKey, cache);
-              }
             }
             return changed ? next : prev;
           });
@@ -10172,14 +9825,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
                 }
               });
             });
-            if (changed) {
-              const userKey = getLikeActorId();
-              if (userKey) {
-                const cache = getUserSocialCache(userKey);
-                cache.saved = { ...(cache.saved || {}), ...next };
-                saveUserSocialCache(userKey, cache);
-              }
-            }
             return changed ? next : prev;
           });
         }
@@ -10326,14 +9971,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
               }
             });
           });
-          if (changed) {
-            const userKey = getLikeActorId();
-            if (userKey) {
-              const cache = getUserSocialCache(userKey);
-              cache.saved = { ...(cache.saved || {}), ...next };
-              saveUserSocialCache(userKey, cache);
-            }
-          }
           return changed ? next : previous;
         });
         if (filteredBookmarks.length === 0) return;
@@ -15134,20 +14771,11 @@ useEffect(() => {
         setNotificationsLoadedForUid(null);
         setNotifUnreadCount(0);
       } else {
-        const bootAliases = resolveAccountProfileAliasesSync(user.uid, user.email || '', [
-          syncNextHandle,
-          syncNextMbId,
-        ]);
-        const restored = readCachedInboxNotificationsSync(user.uid, bootAliases);
-        const keepCurrent =
-          syncedNotifsOwnerUidRef.current === user.uid && syncedNotifsRef.current.length > 0
-            ? mergeInboxNotifications(restored, syncedNotifsRef.current)
-            : restored;
         syncedNotifsOwnerUidRef.current = user.uid;
-        syncedNotifsRef.current = keepCurrent;
-        setSyncedNotifs(keepCurrent);
+        syncedNotifsRef.current = [];
+        setSyncedNotifs([]);
         setNotificationsLoadedForUid(user.uid);
-        setNotifUnreadCount(getUnreadNotificationCounts(keepCurrent, bootAliases).total);
+        setNotifUnreadCount(0);
       }
       // Synchronously update active identity and reset follow state before any async
       // hydration so mixed identities never leak between accounts.
@@ -15181,41 +14809,9 @@ useEffect(() => {
       saveInFlightRef.current = {};
       pendingDesiredSaveRef.current = {};
       setRemoteBookmarkVideos([]);
-      if (user?.uid) {
-        const preKeys = Array.from(
-          new Set(
-            [
-              user.email?.trim().toLowerCase(),
-              syncNextMbId,
-              user.uid,
-            ].filter(Boolean) as string[],
-          ),
-        );
-        const preLiked: Record<string, boolean> = {};
-        const preSaved: Record<string, boolean> = {};
-        preKeys.forEach((k) => {
-          try {
-            const rawLikes = localStorage.getItem(`@masti_liked_videos_${k}`);
-            if (rawLikes) {
-              const parsed = JSON.parse(rawLikes);
-              if (parsed && typeof parsed === 'object') Object.assign(preLiked, parsed);
-            }
-          } catch {}
-          try {
-            const rawSaves = localStorage.getItem(`@masti_saved_videos_${k}`);
-            if (rawSaves) {
-              const parsed = JSON.parse(rawSaves);
-              if (parsed && typeof parsed === 'object') Object.assign(preSaved, parsed);
-            }
-          } catch {}
-          const sc = getUserSocialCache(k);
-          if (sc?.liked && typeof sc.liked === 'object') Object.assign(preLiked, sc.liked);
-          if (sc?.saved && typeof sc.saved === 'object') Object.assign(preSaved, sc.saved);
-        });
-        likedVideosRef.current = preLiked;
-        setLikedVideos(preLiked);
-        setSavedVideos(preSaved);
-      }
+      likedVideosRef.current = {};
+      setLikedVideos({});
+      setSavedVideos({});
       // Public feed browsing does not require sign-in. Protected actions
       // continue to open the login sheet through requireAuth.
 
@@ -15242,12 +14838,9 @@ useEffect(() => {
         setFacebook('');
         setWebsite('');
         setWhatsapp('');
-        const cachedPublicFeed = getCachedMastiBaseFeedSync();
-        setBackendVideos(cachedPublicFeed);
+        setBackendVideos([]);
         setFollowingBackendVideos(null);
-        if (cachedPublicFeed.length === 0) {
-          setVideos([]);
-        }
+        setVideos([]);
         setRemoteBookmarkVideos([]);
         setFollowingUsers([]);
         setFollowingUserAliases([]);
@@ -15640,43 +15233,9 @@ useEffect(() => {
         setFollowingUsers([]);
         setOwnFollowingCount(null);
         setOwnFollowers(0);
-        const socialKeysToCheck = Array.from(
-          new Set(
-            [user.email?.trim().toLowerCase(), accountId].filter(Boolean) as string[],
-          ),
-        );
-        let cachedLiked: Record<string, boolean> = {};
-        let cachedSaved: Record<string, boolean> = {};
-        socialKeysToCheck.forEach((k) => {
-          try {
-            const rawLikes = localStorage.getItem(`@masti_liked_videos_${k}`);
-            if (rawLikes) {
-              const parsed = JSON.parse(rawLikes);
-              if (parsed && typeof parsed === 'object') cachedLiked = { ...cachedLiked, ...parsed };
-            }
-          } catch {}
-          try {
-            const rawSaves = localStorage.getItem(`@masti_saved_videos_${k}`);
-            if (rawSaves) {
-              const parsed = JSON.parse(rawSaves);
-              if (parsed && typeof parsed === 'object') cachedSaved = { ...cachedSaved, ...parsed };
-            }
-          } catch {}
-          const sc = getUserSocialCache(k);
-          if (sc?.liked && typeof sc.liked === 'object') cachedLiked = { ...cachedLiked, ...sc.liked };
-          if (sc?.saved && typeof sc.saved === 'object') cachedSaved = { ...cachedSaved, ...sc.saved };
-        });
-
-        const mergedHydratedLikes: Record<string, boolean> = {
-          ...(value('likedVideos', saved.likedVideos ?? {}) || {}),
-          ...cachedLiked,
-        };
-        likedVideosRef.current = mergedHydratedLikes;
-        setLikedVideos(mergedHydratedLikes);
-        setSavedVideos({
-          ...cachedSaved,
-          ...(value('savedVideos', value('savedPosts', saved.savedVideos ?? {})) || {}),
-        });
+        likedVideosRef.current = {};
+        setLikedVideos({});
+        setSavedVideos({});
         setPinnedVideos(value('pinnedVideos', saved.pinnedVideos ?? {}));
         const hydratedDeleted = value('deletedVideoIds', saved.deletedVideoIds ?? {});
         const mergedDeletedOnLogin = {
@@ -15691,22 +15250,8 @@ useEffect(() => {
         setVideoCoverPositions(savedCoverPositions);
         setDrafts(dedupeDraftItems(value('drafts', saved.drafts ?? [])));
         setCustomSongs(value('customSongs', saved.customSongs ?? []));
-        const hydratedCommentsRaw = value('videoComments', saved.videoComments ?? {});
-        const cleanedHydratedComments: Record<string, any[]> = {};
-        if (hydratedCommentsRaw && typeof hydratedCommentsRaw === 'object') {
-          Object.entries(hydratedCommentsRaw).forEach(([vk, list]) => {
-            if (Array.isArray(list)) {
-              cleanedHydratedComments[vk] = filterOutDeletedCommentsForVideo(vk.replace(/^db-/, ''), list);
-            }
-          });
-        }
-        setVideoComments(cleanedHydratedComments);
-        const rawInboxActs = value('inboxActivities', saved.inboxActivities ?? []);
-        setInboxActivities(
-          Array.isArray(rawInboxActs)
-            ? rawInboxActs.filter((item: any) => !isNotificationDismissed(item))
-            : [],
-        );
+        setVideoComments({});
+        setInboxActivities([]);
 
         // Restore cached local/account videos immediately and trigger feed remapping at 0ms.
         const rawRestoredVideos = value(
@@ -15741,41 +15286,7 @@ useEffect(() => {
         // Pehle call karne se save-effect race condition hota tha jisme empty
         // profileImage saved DP ko overwrite kar deta tha (DP disappear bug)
         setIsLoggedIn(true);
-
-        const isFirstTimeAccountCreation = Boolean(
-          !isMasterAdmin &&
-            !saved?.welcomeNotifSent &&
-            (user?.isNewUser === true || isFreshSignupUid(accountId) || isFirstFirebaseSignIn(user)),
-        );
-        if (isFirstTimeAccountCreation) {
-          const welcomeAliases = Array.from(
-            new Set(
-              [
-                accountId,
-                user.email?.trim().toLowerCase(),
-                persistedMastiBaseUserId,
-                !isPlaceholderProfileHandle(persistedUserId) ? persistedUserId : null,
-              ].filter(Boolean) as string[],
-            ),
-          );
-          void deliverFirstTimeWelcomeNotice({
-            recipientId: accountId,
-            recipientAliases: welcomeAliases,
-            recipientName: persistedName,
-          }).then((createdWelcome) => {
-            clearFreshSignupUid(accountId);
-            void saveProfileCoreRecord(accountId, { welcomeNotifSent: true }).catch(() => {});
-            if (createdWelcome && appAuth.currentUser?.uid === accountId) {
-              const baseNotifs = syncedNotifsOwnerUidRef.current === accountId ? syncedNotifsRef.current : [];
-              const nextMerged = mergeInboxNotifications([createdWelcome], baseNotifs);
-              syncedNotifsOwnerUidRef.current = accountId;
-              syncedNotifsRef.current = nextMerged;
-              setSyncedNotifs(nextMerged);
-              setNotifUnreadCount(getUnreadNotificationCounts(nextMerged, welcomeAliases).total);
-              writeCachedInboxNotificationsSync(accountId, nextMerged, welcomeAliases);
-            }
-          });
-        }
+        clearFreshSignupUid(accountId);
 
         // Immediately refresh feed + bookmarks in parallel right on login (no waiting 30s poll).
         if (inFlightFeedFetchRef.current && !inFlightFeedHadSocialSyncRef.current) {
@@ -16181,12 +15692,6 @@ useEffect(() => {
                     });
                     if (changed) {
                       likedVideosRef.current = next;
-                      const cacheActor = getLikeActorId();
-                      if (cacheActor) {
-                        const cache = getUserSocialCache(cacheActor);
-                        cache.liked = { ...(cache.liked || {}), ...next };
-                        saveUserSocialCache(cacheActor, cache);
-                      }
                     }
                     return changed ? next : prev;
                   });
@@ -16223,14 +15728,6 @@ useEffect(() => {
                         changed = true;
                       }
                     });
-                    if (changed) {
-                      const cacheActor = getLikeActorId();
-                      if (cacheActor) {
-                        const cache = getUserSocialCache(cacheActor);
-                        cache.saved = { ...(cache.saved || {}), ...next };
-                        saveUserSocialCache(cacheActor, cache);
-                      }
-                    }
                     return changed ? next : prev;
                   });
                 }
@@ -16354,32 +15851,6 @@ useEffect(() => {
                   ...(syncedOnBoot?.token ? { token: syncedOnBoot.token } : {}),
                   ...(syncedOnBoot?.apiKey ? { apiKey: syncedOnBoot.apiKey } : {}),
                 });
-                if (!isMasterAdmin && resolvedBootMbId) {
-                  const expandedWelcomeAliases = Array.from(
-                    new Set(
-                      [
-                        accountId,
-                        effectiveSyncEmail,
-                        resolvedBootMbId,
-                        !isPlaceholderProfileHandle(finalBootHandle) ? finalBootHandle : null,
-                      ].filter(Boolean) as string[],
-                    ),
-                  );
-                  if (hasReceivedFirstTimeWelcomeNotice(expandedWelcomeAliases)) {
-                    markFirstTimeWelcomeNoticeSent(expandedWelcomeAliases);
-                  }
-                  if (
-                    syncedNotifsRef.current.length > 0 &&
-                    syncedNotifsOwnerUidRef.current === accountId &&
-                    appAuth.currentUser?.uid === accountId
-                  ) {
-                    writeCachedInboxNotificationsSync(
-                      accountId,
-                      syncedNotifsRef.current,
-                      expandedWelcomeAliases,
-                    );
-                  }
-                }
               }
               if (
                 (isMasterAdmin || parseMastiBaseVerifiedFlag(syncedOnBoot?.isVerified)) &&
@@ -16421,13 +15892,61 @@ useEffect(() => {
     const onIdentitySynced = (evt: any) => {
       const detail = evt?.detail;
       if (!detail?.uid || detail.uid !== appAuth.currentUser?.uid) return;
-      if (detail.mastiBaseUserId) {
-        setMastiBaseUserId((prev) => prev || String(detail.mastiBaseUserId));
+      const resolvedMb = detail.mastiBaseUserId ? String(detail.mastiBaseUserId).trim() : '';
+      if (resolvedMb) {
+        setMastiBaseUserId((prev) => prev || resolvedMb);
         setMastiBaseActiveUser({
           uid: detail.uid,
-          email: appAuth.currentUser?.email || undefined,
-          mastiBaseUserId: String(detail.mastiBaseUserId),
+          email: detail.email || appAuth.currentUser?.email || undefined,
+          mastiBaseUserId: resolvedMb,
+          ...(detail.userId ? { userId: String(detail.userId) } : {}),
+          ...(detail.name ? { name: String(detail.name) } : {}),
         });
+      }
+      const isEditingNow = Boolean(
+        editProfileRef.current ||
+          isSavingProfileRef.current ||
+          Date.now() - lastLocalDpSaveAtRef.current < 15000,
+      );
+      if (!isEditingNow) {
+        const liveFields = latestProfileFieldsRef.current;
+        const nextAvatar = detail.avatarUrl ? normalizeMastiAvatarUrl(String(detail.avatarUrl)) : '';
+        if (nextAvatar && /^https?:\/\//i.test(nextAvatar) && (!liveFields.profileImage || !/^https?:\/\//i.test(liveFields.profileImage))) {
+          setProfileImage(nextAvatar);
+          try {
+            localStorage.setItem('@masti_saved_profile_dp', nextAvatar);
+            localStorage.setItem('@masti_last_dp_uid', detail.uid);
+            localStorage.setItem(`@masti_profile_dp_${detail.uid}`, nextAvatar);
+          } catch {}
+        }
+        const nextHandle = detail.userId ? formatProfileHandle(String(detail.userId)) : '';
+        if (nextHandle && !isPlaceholderProfileHandle(nextHandle) && isPlaceholderProfileHandle(liveFields.userId)) {
+          setUserId(nextHandle);
+          editProfileOriginalUserIdRef.current = nextHandle;
+        }
+        const nextName = detail.name ? cleanDisplayName(String(detail.name), '') : '';
+        if (nextName && (!liveFields.name || liveFields.name === 'New User' || liveFields.name === 'Masti Creator')) {
+          setName(nextName);
+        }
+        const nextBio = typeof detail.bio === 'string' ? detail.bio.trim() : '';
+        if (nextBio && !String(liveFields.bio || '').trim()) {
+          setBio(nextBio);
+        }
+        const links = detail.socialLinks;
+        if (links && typeof links === 'object') {
+          if (links.instagram && !String(liveFields.instagram || '').trim()) setInstagram(String(links.instagram).trim());
+          if (links.youtube && !String(liveFields.youtube || '').trim()) setYoutube(String(links.youtube).trim());
+          if (links.facebook && !String(liveFields.facebook || '').trim()) setFacebook(String(links.facebook).trim());
+          if (links.website && !String(liveFields.website || '').trim()) setWebsite(String(links.website).trim());
+          if (links.whatsapp && !String(liveFields.whatsapp || '').trim()) setWhatsapp(String(links.whatsapp).trim());
+        }
+        if (detail.isVerified) {
+          ownVerificationFetchedRef.current = true;
+          setIsVerified(true);
+        }
+      }
+      if (detail.loginData) {
+        void refetchBackendVideos();
       }
     };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -17858,113 +17377,15 @@ useEffect(() => {
       setNotificationsLoadedForUid(null);
       return;
     }
-    let cancelled = false;
-
-    const syncAliases = resolveAccountProfileAliasesSync(
-      accountUid,
-      appAuth.currentUser?.email,
-      [mastiBaseUserId, !isPlaceholderProfileHandle(userId) ? userId : null],
-    );
-    const syncRestored = readCachedInboxNotificationsSync(accountUid, syncAliases);
-    const initialMerged =
-      syncedNotifsOwnerUidRef.current === accountUid && syncedNotifsRef.current.length > 0
-        ? mergeInboxNotifications(syncRestored, syncedNotifsRef.current)
-        : syncRestored;
-
     syncedNotifsOwnerUidRef.current = accountUid;
-    syncedNotifsRef.current = initialMerged;
-    setSyncedNotifs(initialMerged);
-    setNotifUnreadCount(
-      getUnreadNotificationCounts(initialMerged, [
-        accountUid,
-        appAuth.currentUser?.email,
-        mastiBaseUserId,
-        userId,
-        ...syncAliases,
-      ]).total,
-    );
+    syncedNotifsRef.current = [];
+    setSyncedNotifs([]);
+    setNotifUnreadCount(0);
     setNotificationsLoadedForUid(accountUid);
-
-    const normRestoreSet = new Set(
-      [accountUid, appAuth.currentUser?.email, mastiBaseUserId, !isPlaceholderProfileHandle(userId) ? userId : null, ...syncAliases]
-        .filter(Boolean)
-        .flatMap((v) => {
-          const norm = normalizedIdentity(v);
-          if (!norm) return [];
-          const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
-          return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
-        }),
-    );
-
-    const storageKey = `${INBOX_NOTIFICATIONS_STORAGE_PREFIX}${accountUid}`;
-    AsyncStorage.getItem(storageKey)
-      .then(raw => {
-        if (cancelled || appAuth.currentUser?.uid !== accountUid) return;
-        let asyncParsed: any[] = [];
-        try {
-          const parsed = raw ? JSON.parse(raw) : [];
-          if (Array.isArray(parsed)) {
-            asyncParsed = parsed.filter(
-              (item) =>
-                item &&
-                !isNotificationDismissed(item) &&
-                doesNotificationTargetAliases(item, normRestoreSet),
-            );
-          }
-        } catch {
-          asyncParsed = [];
-        }
-        if (asyncParsed.length === 0) return;
-        const baseList = syncedNotifsOwnerUidRef.current === accountUid ? syncedNotifsRef.current : [];
-        const merged = mergeInboxNotifications(asyncParsed, baseList);
-        syncedNotifsOwnerUidRef.current = accountUid;
-        syncedNotifsRef.current = merged;
-        setSyncedNotifs(merged);
-        setNotifUnreadCount(
-          getUnreadNotificationCounts(merged, [
-            accountUid,
-            appAuth.currentUser?.email,
-            mastiBaseUserId,
-            userId,
-            ...syncAliases,
-          ]).total,
-        );
-      })
-      .catch(error => {
-        if (cancelled) return;
-        console.warn('[MastiBase notification] local restore failed:', error);
-      });
-
-    return () => {
-      cancelled = true;
-    };
   }, [appAuth.currentUser?.uid, appAuth.currentUser?.email]);
 
-  // Save both new activity and read state under the active account's UID & aliases.
-  useEffect(() => {
-    const accountUid = appAuth.currentUser?.uid || null;
-    if (
-      !accountUid ||
-      notificationsLoadedForUid !== accountUid ||
-      syncedNotifsOwnerUidRef.current !== accountUid
-    ) {
-      return;
-    }
-    const activeAliases = [
-      accountUid,
-      appAuth.currentUser?.email,
-      mastiBaseUserId,
-      !isPlaceholderProfileHandle(userId) ? userId : null,
-      ...knownHandlesRef.current,
-    ];
-    writeCachedInboxNotificationsSync(accountUid, syncedNotifs, activeAliases);
-    setNotifUnreadCount(
-      getUnreadNotificationCounts(syncedNotifs, activeAliases).total,
-    );
-  }, [syncedNotifs, notificationsLoadedForUid, appAuth.currentUser?.uid, appAuth.currentUser?.email, userId, mastiBaseUserId]);
-
   // Derive creator aliases from videos strictly owned by the signed-in account
-  // so remote MastiBase notifications (e.g. under usr_...) resolve even before profile sync completes.
+  // so remote MastiBase notifications resolve cleanly.
   const ownedCreatorAliasesKey = useMemo(() => {
     const currentUid = appAuth.currentUser?.uid;
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
@@ -17992,33 +17413,19 @@ useEffect(() => {
     return Array.from(derived).filter(Boolean).sort().join(',');
   }, [videos, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, userId]);
 
-  // ── Live MastiBase notifications listener ─────────────────────────────────
+  // ── Live MastiBase notifications listener (strictly per-user mastiUserId) ──
   useEffect(() => {
-    const email = appAuth.currentUser?.email?.trim().toLowerCase();
     const authUid = appAuth.currentUser?.uid;
-    const unprefixedHandle = !isPlaceholderProfileHandle(userId)
-      ? String(userId ?? '').trim().replace(/^@+/, '')
-      : '';
     const accountUid = authUid || null;
     if (!accountUid || notificationsLoadedForUid !== accountUid) return;
 
-    const derivedOwnerAliases = ownedCreatorAliasesKey ? ownedCreatorAliasesKey.split(',').filter(Boolean) : [];
-    const baseOwnerIds = [
-      mastiBaseUserId,
-      ...derivedOwnerAliases,
-      email,
-      authUid,
-      unprefixedHandle,
-      !isPlaceholderProfileHandle(userId) ? userId : null,
-      ...knownHandlesRef.current.map(normalizedIdentity),
-    ]
-      .filter(Boolean)
-      .map(value => String(value));
-    const notificationOwnerIds = Array.from(new Set([
-      ...baseOwnerIds,
-      ...getCachedMastiBaseAliases(baseOwnerIds),
-    ]));
-    if (notificationOwnerIds.length === 0) {
+    const headerUserId = String(getMastiBaseAuthHeaders()['x-user-id'] || '').trim();
+    const strictMastiUserId = String(
+      (mastiBaseUserId && mastiBaseUserId !== 'usr_anonymous' ? mastiBaseUserId : '') ||
+        (headerUserId && headerUserId !== 'usr_anonymous' ? headerUserId : ''),
+    ).trim();
+
+    if (!strictMastiUserId) {
       syncedNotifsOwnerUidRef.current = accountUid;
       setSyncedNotifs([]);
       syncedNotifsRef.current = [];
@@ -18027,6 +17434,14 @@ useEffect(() => {
       refreshInboxFnRef.current = null;
       return;
     }
+
+    const notificationOwnerIds = [strictMastiUserId];
+    const countAliases = [
+      strictMastiUserId,
+      accountUid,
+      appAuth.currentUser?.email,
+      !isPlaceholderProfileHandle(userId) ? userId : null,
+    ].filter(Boolean) as string[];
     let disposed = false;
 
     const applyReadStateToList = (list: any[]) => {
@@ -18043,58 +17458,21 @@ useEffect(() => {
       });
     };
 
-    const mergeAndPublishNotifications = (incomingList: any[], aliasesForCount: string[]) => {
+    const publishServerNotifications = (incomingList: any[]) => {
       if (disposed || appAuth.currentUser?.uid !== accountUid) return [];
-      const expandedAliases = Array.from(new Set([...aliasesForCount, ...getCachedMastiBaseAliases(aliasesForCount)]));
-      const normOwnerSet = new Set(
-        expandedAliases
-          .flatMap((v) => {
-            const norm = normalizedIdentity(v);
-            if (!norm) return [];
-            const local = norm.includes('@') ? norm.split('@')[0]?.trim() : '';
-            return local && local !== 'user' && local !== 'newuser' ? [norm, local] : [norm];
-          })
-          .filter(Boolean),
-      );
-      const isOwnedIfVideoNotification = (n: any) => {
-        if (!doesNotificationTargetAliases(n, normOwnerSet)) return false;
-        const rawType = String(n?.type || n?.notificationType || '').trim().toLowerCase();
-        const notifMediaId = n?.videoId || n?.mediaId;
-        if (['like', 'comment', 'share', 'save', 'bookmark'].includes(rawType) && notifMediaId) {
-          const relatedVideo = videos.find(
-            (v) =>
-              normalizedMediaIdentity(v.id) === normalizedMediaIdentity(notifMediaId) ||
-              normalizedMediaIdentity(v.backendVideoId) === normalizedMediaIdentity(notifMediaId) ||
-              normalizedMediaIdentity(v.mediaId) === normalizedMediaIdentity(notifMediaId),
-          );
-          if (relatedVideo && !isVideoOwnedByCurrentUser(relatedVideo)) {
-            return false;
-          }
-        }
-        return true;
-      };
       const normalizedIncoming = applyReadStateToList(incomingList)
         .map((n: any) => ({
           ...n,
           fromUserName: n.fromUserName || notificationActorLabel(n),
         }))
-        .filter(
-          (n: any) => !isNotificationDismissed(n) && isOwnedIfVideoNotification(n),
-        );
+        .filter((n: any) => !isNotificationDismissed(n));
 
-      const baseExisting =
-        syncedNotifsOwnerUidRef.current === accountUid
-          ? syncedNotifsRef.current.filter((n: any) => isOwnedIfVideoNotification(n))
-          : [];
-      const merged = mergeInboxNotifications(normalizedIncoming, baseExisting).filter((n: any) =>
-        isOwnedIfVideoNotification(n),
-      );
+      const nextList = dedupeNotificationsSemantic(normalizedIncoming);
       syncedNotifsOwnerUidRef.current = accountUid;
-      syncedNotifsRef.current = merged;
-      setSyncedNotifs(merged);
-      setNotifUnreadCount(getUnreadNotificationCounts(merged, expandedAliases).total);
-      writeCachedInboxNotificationsSync(accountUid, merged, expandedAliases);
-      return merged;
+      syncedNotifsRef.current = nextList;
+      setSyncedNotifs(nextList);
+      setNotifUnreadCount(getUnreadNotificationCounts(nextList, countAliases).total);
+      return nextList;
     };
 
     const refreshMastiBaseNotifications = async (): Promise<boolean> => {
@@ -18107,12 +17485,7 @@ useEffect(() => {
           return false;
         }
         let notifErrored = false;
-        const rawFetched = await fetchUserNotifications(notificationOwnerIds, {
-          onPartial: (partialList) => {
-            if (disposed || !Array.isArray(partialList) || partialList.length === 0) return;
-            mergeAndPublishNotifications(partialList, notificationOwnerIds);
-          },
-        }).catch(() => {
+        const rawFetched = await fetchUserNotifications(notificationOwnerIds).catch(() => {
           notifErrored = true;
           return [];
         });
@@ -18125,22 +17498,14 @@ useEffect(() => {
         if (disposed) return false;
         fetchSucceeded = true;
 
-        // Sync discovered usr_... ID into state so future polls/renders already know it
-        const expandedAfterFetch = getCachedMastiBaseAliases(notificationOwnerIds);
-        const discoveredMbId = expandedAfterFetch.find((a) => a.startsWith('usr_') && a !== 'usr_anonymous');
-        if (discoveredMbId && !mastiBaseUserId) {
-          setMastiBaseUserId(discoveredMbId);
-        }
-
-        const allAliasesForCount = Array.from(new Set([...notificationOwnerIds, ...expandedAfterFetch]));
-        const mergedImmediate = mergeAndPublishNotifications(fetched, allAliasesForCount);
+        const published = publishServerNotifications(fetched);
         setInboxLoading(false);
 
-        const toHydrate = mergedImmediate.slice(0, 40);
+        const toHydrate = published.slice(0, 40);
         if (toHydrate.length > 0) {
           const hydratedNotifs = await hydrateNotificationActors(toHydrate).catch(() => toHydrate);
           if (disposed) return fetchSucceeded;
-          mergeAndPublishNotifications(hydratedNotifs, allAliasesForCount);
+          publishServerNotifications(hydratedNotifs);
         }
         return true;
       } finally {
@@ -18157,11 +17522,8 @@ useEffect(() => {
         void refreshOwnMastiBaseStatus(true);
         void refreshOwnFollowsRef.current();
       }
-      mergeAndPublishNotifications([incomingNotif], notificationOwnerIds);
-
-      const hydratedIncoming = await hydrateNotificationActors([incomingNotif]).catch(() => [incomingNotif]);
-      if (disposed) return;
-      mergeAndPublishNotifications(hydratedIncoming, notificationOwnerIds);
+      const nextCombined = dedupeNotificationsSemantic([incomingNotif, ...syncedNotifsRef.current]);
+      publishServerNotifications(nextCombined);
     });
     const onLocalNotif = () => {
       void refreshMastiBaseNotifications();
@@ -18176,7 +17538,7 @@ useEffect(() => {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         void refreshMastiBaseNotifications();
       },
-      showInbox ? 12000 : 30000,
+      showInbox ? 4000 : 30000,
     );
     return () => {
       disposed = true;
@@ -18187,10 +17549,9 @@ useEffect(() => {
       }
       clearInterval(refreshTimer);
     };
-  }, [userId, mastiBaseUserId, ownedCreatorAliasesKey, showInbox, appAuth.currentUser?.uid, appAuth.currentUser?.email, notificationsLoadedForUid, refreshOwnMastiBaseStatus]);
+  }, [userId, mastiBaseUserId, showInbox, appAuth.currentUser?.uid, appAuth.currentUser?.email, notificationsLoadedForUid, refreshOwnMastiBaseStatus]);
 
   const markVisibleNotificationsRead = async () => {
-    const accountUid = appAuth.currentUser?.uid;
     const currentNotifications = syncedNotifsRef.current;
     const unread = currentNotifications.filter(notification => !notification.read && !notification.isRead && notification.id);
     if (unread.length === 0) return;
@@ -18203,19 +17564,17 @@ useEffect(() => {
         ]).filter(Boolean),
       ),
     );
-    const derivedOwnerAliases = ownedCreatorAliasesKey ? ownedCreatorAliasesKey.split(',').filter(Boolean) : [];
-    const baseAliases = [
+    const headerUserId = String(getMastiBaseAuthHeaders()['x-user-id'] || '').trim();
+    const strictMastiUserId = String(
+      (mastiBaseUserId && mastiBaseUserId !== 'usr_anonymous' ? mastiBaseUserId : '') ||
+        (headerUserId && headerUserId !== 'usr_anonymous' ? headerUserId : ''),
+    ).trim();
+    const currentAliases = [
+      strictMastiUserId,
       appAuth.currentUser?.uid,
       appAuth.currentUser?.email,
-      mastiBaseUserId,
-      ...derivedOwnerAliases,
       userId,
-      ...knownHandlesRef.current,
     ].filter(Boolean) as string[];
-    const currentAliases = Array.from(new Set([
-      ...baseAliases,
-      ...getCachedMastiBaseAliases(baseAliases),
-    ]));
 
     const markedRead = currentNotifications.map(notification =>
       unreadIds.includes(String(notification.id))
@@ -18226,12 +17585,11 @@ useEffect(() => {
     setSyncedNotifs(markedRead);
     setNotifUnreadCount(getUnreadNotificationCounts(markedRead, currentAliases).total);
 
-    if (accountUid) {
-      writeCachedInboxNotificationsSync(accountUid, markedRead, currentAliases);
+    if (strictMastiUserId) {
+      await markUserNotificationsAsRead([strictMastiUserId], unreadIds).catch(error => {
+        console.warn('[MastiBase notification] mark-read failed:', error);
+      });
     }
-    await markUserNotificationsAsRead(currentAliases, unreadIds).catch(error => {
-      console.warn('[MastiBase notification] mark-read failed:', error);
-    });
   };
 
   // Let the Inbox finish entering and show new rows briefly, then mark what
@@ -18500,70 +17858,6 @@ useEffect(() => {
     };
   };
 
-  const sendNotification = async (targetId: string, payload: Record<string, any>) => {
-    const extraRecipientAliases = Array.isArray(payload.recipientAliases)
-      ? payload.recipientAliases.map((v: any) => String(v ?? '').trim()).filter(Boolean)
-      : [];
-    const targetUserId = String(targetId ?? extraRecipientAliases[0] ?? '').trim();
-    if (!targetUserId && extraRecipientAliases.length === 0) return;
-
-    const actor = resolveCurrentSocialActorIdentity();
-    const actorHandle = actor.actorHandle;
-    const actorName = actor.isAdmin
-      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
-      : (actor.actorName || actorHandle);
-    const actorDp = actor.actorDp;
-
-    const type = String(payload.type || 'activity') as any;
-    const currentAliases = actor.aliases;
-
-    const recipientAliases = Array.from(
-      new Set([targetUserId, payload.videoOwnerId, ...extraRecipientAliases].filter(Boolean).map(String)),
-    );
-
-    const result = await createIsolatedNotification({
-      recipientId: targetUserId,
-      recipientAliases,
-      videoOwnerId: payload.videoOwnerId ? String(payload.videoOwnerId) : targetUserId,
-      senderId: actorHandle,
-      senderAliases: currentAliases,
-      senderName: actorName,
-      senderAvatar: actorDp,
-      type,
-      videoId: payload.videoId,
-      videoThumbnail: payload.videoThumbnail ? String(payload.videoThumbnail) : '',
-      comment: payload.comment,
-    });
-
-    if (result) {
-      const derivedOwnerAliases = ownedCreatorAliasesKey ? ownedCreatorAliasesKey.split(',').filter(Boolean) : [];
-      const myNormAliases = new Set(
-        [...currentAliases, ...knownHandlesRef.current, ...derivedOwnerAliases]
-          .map(normalizedIdentity)
-          .filter(Boolean),
-      );
-      const resultRecAliases = [
-        result.recipientId,
-        result.videoOwnerId,
-        ...(Array.isArray(result.recipientAliases) ? result.recipientAliases : []),
-      ]
-        .map(normalizedIdentity)
-        .filter(Boolean);
-      const isTargetMe =
-        resultRecAliases.some(alias => myNormAliases.has(alias)) &&
-        !myNormAliases.has(normalizedIdentity(result.senderId));
-
-      if (isTargetMe && actor.uid && appAuth.currentUser?.uid === actor.uid) {
-        const baseNotifs = syncedNotifsOwnerUidRef.current === actor.uid ? syncedNotifsRef.current : [];
-        const nextMerged = mergeInboxNotifications([result], baseNotifs);
-        syncedNotifsOwnerUidRef.current = actor.uid;
-        syncedNotifsRef.current = nextMerged;
-        setSyncedNotifs(nextMerged);
-        setNotifUnreadCount(getUnreadNotificationCounts(nextMerged, currentAliases).total);
-      }
-    }
-  };
-
   const addVideoActivityForOwner = (item: any, type: 'like' | 'comment' | 'share' | 'save', extra: Record<string, any> = {}) => {
     const actor = resolveCurrentSocialActorIdentity();
     const activity = {
@@ -18577,62 +17871,6 @@ useEffect(() => {
     };
     addLocalOwnerActivity(item, activity);
     return activity;
-  };
-
-  const notifyVideoOwner = async (item: any, type: 'like' | 'comment' | 'share' | 'save', extra: Record<string, any> = {}) => {
-    if (!item?.id) return;
-    if (isVideoOwnedByCurrentUser(item)) return;
-    const baseOwnerAliases = getVideoOwnerIdentities(item);
-    const ownerAliases = Array.from(new Set([
-      ...baseOwnerAliases,
-      ...getCachedMastiBaseAliases(baseOwnerAliases),
-    ]));
-    const actor = resolveCurrentSocialActorIdentity();
-    const actorSelfSet = new Set(
-      [...actor.aliases, actor.uid, actor.email, actor.mastiBaseUserId, actor.actorHandle]
-        .map(normalizedIdentity)
-        .filter(Boolean),
-    );
-    if (ownerAliases.some((a) => actorSelfSet.has(normalizedIdentity(a)))) {
-      return;
-    }
-    const ownerNotificationId =
-      item?.backendUserId ||
-      item?.profile?.mastiBaseUserId ||
-      item?.profile?.id ||
-      item?.accountId ||
-      item?.ownerAccountId ||
-      item?.creatorAccountId ||
-      item?.ownerId ||
-      item?.firebaseUid ||
-      item?.profile?.firebaseUid ||
-      item?.ownerEmail ||
-      item?.userEmail ||
-      item?.profile?.email ||
-      item?.profile?.username ||
-      item?.profile?.userName ||
-      videoOwnerId(item) ||
-      ownerAliases[0];
-    if (!ownerNotificationId && ownerAliases.length === 0) return;
-    const rawThumb = String(
-      item?.thumbnailUrl ||
-      item?.thumbnail ||
-      item?.song?.cover ||
-      item?.musicCover ||
-      '',
-    ).trim();
-    const videoThumbnail =
-      rawThumb && !/\.(mp4|webm|mov|m3u8)(\?|$)/i.test(rawThumb)
-        ? rawThumb
-        : '';
-    await sendNotification(String(ownerNotificationId || ownerAliases[0]), {
-      type,
-      videoId: item.id,
-      videoOwnerId: String(ownerNotificationId || ownerAliases[0]),
-      recipientAliases: ownerAliases,
-      videoThumbnail,
-      ...extra,
-    });
   };
 
   const propagateUserAvatarAcrossApp = (
@@ -18962,7 +18200,7 @@ useEffect(() => {
     }
 
     const rawPic = normalizeMastiAvatarUrl(
-      activity?.profilePic || activity?.fromProfilePic || activity?.avatar || activity?.userAvatar || '',
+      activity?.actorAvatar || activity?.profilePic || activity?.fromProfilePic || activity?.avatar || activity?.userAvatar || '',
     );
     if (
       rawPic &&
@@ -19084,15 +18322,10 @@ useEffect(() => {
       instagram,
       facebook,
       videos: ownVideos,
-      likedVideos,
-      savedVideos,
-      savedPosts: savedVideos,
       pinnedVideos,
       deletedVideoIds,
       drafts,
       customSongs,
-      videoComments,
-      inboxActivities,
     };
     // Local cache (device storage)
     AsyncStorage.setItem(`${PROFILE_STORAGE_PREFIX}${uid}`, JSON.stringify(snapshot))
@@ -19113,14 +18346,10 @@ useEffect(() => {
     youtube,
     instagram,
     facebook,
-    likedVideos,
-    savedVideos,
     pinnedVideos,
     deletedVideoIds,
     drafts,
     customSongs,
-    videoComments,
-    inboxActivities,
     videos,
   ]);
 
@@ -21250,6 +20479,8 @@ useEffect(() => {
               username: latestHandle.replace(/^@+/, ''),
               userId: latestHandle,
               avatarUrl: cloudUrl,
+              forceAvatarUpdate: true,
+              isExplicitProfileEdit: true,
               bio: String(latestFields.bio || '').trim(),
               socialLinks: {
                 instagram: String(latestFields.instagram || '').trim(),
@@ -21625,12 +20856,6 @@ useEffect(() => {
             .filter((h) => Boolean(h) && !isPlaceholderProfileHandle(h)),
         ),
       );
-      const preservedLikedVideos =
-        Object.keys(likedVideos).length > 0 ? likedVideos : (localSnapshot.likedVideos ?? {});
-      const preservedSavedVideos =
-        Object.keys(savedVideos).length > 0
-          ? savedVideos
-          : (localSnapshot.savedVideos ?? localSnapshot.savedPosts ?? {});
       const preservedPinnedVideos =
         Object.keys(pinnedVideos).length > 0 ? pinnedVideos : (localSnapshot.pinnedVideos ?? {});
       const preservedDeletedVideoIds =
@@ -21643,22 +20868,11 @@ useEffect(() => {
         customSongs.length > 0
           ? customSongs
           : (Array.isArray(localSnapshot.customSongs) ? localSnapshot.customSongs : []);
-      const preservedVideoComments =
-        Object.keys(videoComments).length > 0 ? videoComments : (localSnapshot.videoComments ?? {});
-      const preservedInboxActivities =
-        inboxActivities.length > 0
-          ? inboxActivities
-          : (Array.isArray(localSnapshot.inboxActivities) ? localSnapshot.inboxActivities : []);
       const preservedAccountSocialFields = {
-        likedVideos: preservedLikedVideos,
-        savedVideos: preservedSavedVideos,
-        savedPosts: preservedSavedVideos,
         pinnedVideos: preservedPinnedVideos,
         deletedVideoIds: preservedDeletedVideoIds,
         drafts: preservedDrafts,
         customSongs: preservedCustomSongs,
-        videoComments: preservedVideoComments,
-        inboxActivities: preservedInboxActivities,
         previousHandles: nextPreviousHandles,
       };
       const profileSnapshot = {
@@ -21827,6 +21041,8 @@ useEffect(() => {
         username: savedHandle.replace(/^@+/, ''),
         userId: savedHandle,
         avatarUrl: remoteCandidatePhoto || undefined,
+        ...(pendingLocalAvatar ? { forceAvatarUpdate: true } : {}),
+        isExplicitProfileEdit: true,
         bio: bio.trim(),
         socialLinks: {
           instagram: instagram.trim(),
@@ -22087,6 +21303,7 @@ useEffect(() => {
           : video
       )));
       void refetchBackendVideos();
+      void refreshOwnMastiBaseStatus(true);
       if (avatarUploadError) {
         console.warn('[Profile] MastiBash profile photo upload failed:', avatarUploadError);
       }
@@ -22984,7 +22201,6 @@ useEffect(() => {
     if (!item?.id) return;
     const aliases = getLikeIdAliases(item.id);
     const mediaId = String(item?.id ?? '').trim().replace(/^db-/, '');
-    const optimisticCount = resolveVideoShareCount(item, shareCountsRef.current) + 1;
     const applyShareCountState = (countVal: number) => {
       if (mediaId) {
         recentlySharedAtRef.current[mediaId] = Date.now();
@@ -23037,7 +22253,6 @@ useEffect(() => {
     };
 
     if (item?.isSponsoredAd) {
-      applyShareCountState(optimisticCount);
       return;
     }
 
@@ -23045,10 +22260,8 @@ useEffect(() => {
       throw new Error('Sign in to sync this share count.');
     }
     const shareActor = resolveCurrentSocialActorIdentity();
-    const actorId = shareActor.actorId || getLikeActorId();
+    const actorId = getLikeActorId() || shareActor.actorId;
     if (!actorId || !mediaId) throw new Error('Sign in to sync this share count.');
-
-    applyShareCountState(optimisticCount);
 
     const response = normalizeMastiBaseActionResponse(await shareMastiBaseVideo({
       mediaId,
@@ -23057,17 +22270,19 @@ useEffect(() => {
       userAvatar: shareActor.actorDp || '',
       platform,
     }));
-    if (response.success === false) {
+    if (response.success === false || response.fromFallback) {
       throw new Error(response.error || 'Could not save this share.');
     }
-    const remoteShareCount = !response.fromFallback ? mastiBaseCount(response.sharesCount) : undefined;
-    const confirmedCount = remoteShareCount !== undefined ? remoteShareCount : optimisticCount;
-    applyShareCountState(confirmedCount);
-    try {
-      await incrementShareLive(item.id, confirmedCount);
-    } catch (error) {
-      console.warn('[Share] MastiBase saved the share; live mirror update failed:', error);
+    const remoteShareCount = mastiBaseCount(response.sharesCount);
+    if (remoteShareCount !== undefined) {
+      applyShareCountState(remoteShareCount);
+      try {
+        await incrementShareLive(item.id, remoteShareCount);
+      } catch (error) {
+        console.warn('[Share] MastiBase saved the share; live mirror update failed:', error);
+      }
     }
+    void refreshOwnMastiBaseStatus(true);
   };
 
   const handleShare = async (item?: any) => {
@@ -23113,7 +22328,6 @@ useEffect(() => {
     }
 
     if (shared) {
-      notifyVideoOwner(videoToShare, 'share').catch(() => {});
       try {
         await recordMastiBaseShare(videoToShare, 'direct');
       } catch (error) {
@@ -23847,7 +23061,7 @@ useEffect(() => {
     const cleanId = String(vid ?? '').replace(/^db-/, '');
     if (cleanId && !currentVideoItem?.isSponsoredAd) {
       try {
-        const refreshed = await getMastiBaseComments(cleanId);
+        const refreshed = await getMastiBaseComments(cleanId, getLikeActorId() || undefined);
         const cleanComments = filterOutDeletedCommentsForVideo(cleanId, refreshed);
         const aliases = getLikeIdAliases(vid);
         aliases.forEach((k) => {
@@ -23952,6 +23166,12 @@ useEffect(() => {
   
   const isUserFollowing = (target: any) => {
     if (!target) return false;
+    if (typeof target?.social?.isFollowingCreator === 'boolean') {
+      return target.social.isFollowingCreator;
+    }
+    if (typeof target?.isFollowingCreator === 'boolean') {
+      return target.isFollowingCreator;
+    }
     const targetKeys = getVideoOwnerIdentities(target);
     if (targetKeys.length === 0) return false;
     const safeFollowing = [
@@ -24195,28 +23415,8 @@ useEffect(() => {
         typeof response.isFollowing === 'boolean' ? response.isFollowing : desiredFollowing;
       const rawConfirmedFollowers = mastiBaseCount(response.followersCount);
       const rawConfirmedFollowing = mastiBaseCount(response.followingCount);
-      const currentRealTargetFollowers =
-        selectedUserRef.current && targetMatches(selectedUserRef.current)
-          ? resolvedSelectedFollowersList.length
-          : 0;
-      const estimatedRealTargetFollowers = confirmedIsFollowing
-        ? currentRealTargetFollowers + (isFollowing ? 0 : 1)
-        : Math.max(0, currentRealTargetFollowers - (isFollowing ? 1 : 0));
-      const confirmedFollowers =
-        rawConfirmedFollowers !== undefined &&
-        Math.abs(rawConfirmedFollowers - estimatedRealTargetFollowers) <= 1
-          ? rawConfirmedFollowers
-          : (selectedUserRef.current && targetMatches(selectedUserRef.current)
-              ? estimatedRealTargetFollowers
-              : undefined);
-      const estimatedRealOwnFollowing = confirmedIsFollowing
-        ? resolvedOwnFollowingList.length + (isFollowing ? 0 : 1)
-        : Math.max(0, resolvedOwnFollowingList.length - (isFollowing ? 1 : 0));
-      const confirmedFollowing =
-        rawConfirmedFollowing !== undefined &&
-        Math.abs(rawConfirmedFollowing - estimatedRealOwnFollowing) <= 1
-          ? rawConfirmedFollowing
-          : estimatedRealOwnFollowing;
+      const confirmedFollowers = rawConfirmedFollowers;
+      const confirmedFollowing = rawConfirmedFollowing;
 
       if (confirmedIsFollowing) {
         remoteFollowingStateRef.current.set(canonicalFollowee, {
@@ -24333,18 +23533,12 @@ useEffect(() => {
         }));
       }
 
-      if (confirmedIsFollowing && !isFollowing) {
-        await sendNotification(remoteFollowingId, {
-          type: 'follow',
-          recipientAliases: resolvedTargetAliases,
-        }).catch(() => {});
-      }
-
       followInFlightKeysRef.current.delete(followLockKey);
       void refreshSelectedPublicProfileRef.current();
       void refreshSelectedProfileFollowsRef.current();
       void refreshOwnMastiBaseStatus(true);
       void refreshOwnFollowsRef.current();
+      void refetchBackendVideos();
     } catch (err) {
       if (appAuth.currentUser?.uid === activeUid) {
         console.warn('[MastiBase] Follow update failed:', err);
@@ -24356,24 +23550,23 @@ useEffect(() => {
   };
 
 
-  const handleLike = async (item) => {
+  const handleLike = async (item: any) => {
     if (!item?.id || !appAuth.currentUser?.uid) return;
     const actorId = getLikeActorId();
     if (!actorId) return;
     const aliases = getLikeIdAliases(item.id);
     const mediaId = String(item?.id ?? '').trim().replace(/^db-/, '');
+    if (!mediaId) return;
 
     const isLiked = resolveVideoLikedState(item, likedVideosRef.current);
     const nextLiked = !isLiked;
-    const currentLikeCount = resolveVideoLikeCount(item, liveLikeCountsRef.current);
-    const optimisticLikeCount = nextLiked
-      ? currentLikeCount + 1
-      : Math.max(0, currentLikeCount - 1);
 
-    const applyLocalLikeState = (likedVal: boolean, countVal: number) => {
+    const applyServerLikeState = (likedVal: boolean, countVal?: number) => {
       if (mediaId) {
         recentlyLikedAtRef.current[mediaId] = Date.now();
-        patchCachedMastiBaseFeedSocial(mediaId, { likes: countVal });
+        if (countVal !== undefined) {
+          patchCachedMastiBaseFeedSocial(mediaId, { likes: countVal });
+        }
       }
       setLikedVideos(prev => {
         const next = { ...prev };
@@ -24381,118 +23574,74 @@ useEffect(() => {
         likedVideosRef.current = next;
         return next;
       });
-      setLiveLikeCounts(prev => {
-        const next = { ...prev };
-        aliases.forEach((k) => { next[k] = countVal; });
-        liveLikeCountsRef.current = next;
-        return next;
-      });
+      if (countVal !== undefined) {
+        setLiveLikeCounts(prev => {
+          const next = { ...prev };
+          aliases.forEach((k) => { next[k] = countVal; });
+          liveLikeCountsRef.current = next;
+          return next;
+        });
+      }
       setVideos(prev => prev.map(v => {
         const vClean = String(v?.id ?? '').trim().replace(/^db-/, '');
         if (v.id === item.id || (mediaId && vClean === mediaId)) {
           return {
             ...v,
-            likes: countVal,
-            likesCount: countVal,
+            ...(countVal !== undefined ? { likes: countVal, likesCount: countVal } : {}),
             isLiked: likedVal,
-            social: { ...(v.social || {}), likes: countVal, isLiked: likedVal },
+            social: {
+              ...(v.social || {}),
+              ...(countVal !== undefined ? { likes: countVal } : {}),
+              isLiked: likedVal,
+            },
           };
         }
         return v;
       }));
-
-      const cache = getUserSocialCache(actorId);
-      cache.liked = cache.liked || {};
-      aliases.forEach((k) => { cache.liked[k] = likedVal; });
-      saveUserSocialCache(actorId, cache);
     };
-
-    applyLocalLikeState(nextLiked, optimisticLikeCount);
 
     Animated.sequence([
       Animated.spring(likeScale, { toValue: nextLiked ? 1.4 : 0.85, friction: 3, useNativeDriver: true }),
       Animated.spring(likeScale, { toValue: 1, friction: 3, useNativeDriver: true }),
     ]).start();
-    if (!mediaId || !actorId) return;
 
     if (item?.isSponsoredAd) {
       return;
     }
 
-    if (nextLiked) {
-      notifyVideoOwner(item, 'like').catch(() => {});
-    }
-
-    pendingDesiredLikeRef.current[mediaId] = nextLiked;
     if (likeInFlightRef.current[mediaId]) {
       return;
     }
 
     likeInFlightRef.current[mediaId] = true;
-    let lastConfirmedLiked = nextLiked;
-    let lastConfirmedCount = optimisticLikeCount;
-
     try {
-      while (typeof pendingDesiredLikeRef.current[mediaId] === 'boolean') {
-        const targetLiked = pendingDesiredLikeRef.current[mediaId] as boolean;
-        delete pendingDesiredLikeRef.current[mediaId];
+      const likeActor = resolveCurrentSocialActorIdentity();
+      const response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
+        mediaId,
+        userId: actorId,
+        userName: likeActor.actorName || actorId,
+        userAvatar: likeActor.actorDp || '',
+        like: nextLiked,
+      }));
 
-        const likeActor = resolveCurrentSocialActorIdentity();
-        let response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
-          mediaId,
-          userId: actorId,
-          userName: likeActor.actorName || actorId,
-          userAvatar: likeActor.actorDp || '',
-          like: targetLiked,
-        }));
-
-        // MastiBase /api/v1/social/like behaves as a toggle endpoint (ignoring `like`),
-        // so if the server was previously out of sync and toggled opposite to user intent,
-        // issue a single corrective toggle when the user's latest intent is still `targetLiked`.
-        if (
-          !response.fromFallback &&
-          typeof response.isLiked === 'boolean' &&
-          response.isLiked !== targetLiked &&
-          pendingDesiredLikeRef.current[mediaId] === undefined
-        ) {
-          response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
-            mediaId,
-            userId: actorId,
-            userName: likeActor.actorName || actorId,
-            userAvatar: likeActor.actorDp || '',
-            like: targetLiked,
-          }));
-        }
-
-        if (!response.fromFallback) {
-          lastConfirmedLiked =
-            typeof response.isLiked === 'boolean' ? response.isLiked : targetLiked;
-          const rawRemoteCount = mastiBaseCount(response.likesCount);
-          const fallbackCount = resolveVideoLikeCount(item, liveLikeCountsRef.current);
-          lastConfirmedCount = rawRemoteCount !== undefined ? rawRemoteCount : fallbackCount;
-          if (rawRemoteCount === undefined && lastConfirmedLiked && lastConfirmedCount < 1) {
-            lastConfirmedCount = 1;
-          }
-        } else {
-          lastConfirmedLiked = targetLiked;
-          lastConfirmedCount = resolveVideoLikeCount(item, liveLikeCountsRef.current);
-          if (lastConfirmedLiked && lastConfirmedCount < 1) {
-            lastConfirmedCount = 1;
-          }
-        }
-
-        if (pendingDesiredLikeRef.current[mediaId] === undefined) {
-          applyLocalLikeState(lastConfirmedLiked, lastConfirmedCount);
-        }
+      if (response.success === false || response.fromFallback) {
+        return;
       }
 
-      try {
-        await setLikeLive(item.id, lastConfirmedLiked, lastConfirmedCount, lastConfirmedCount);
-      } catch (error) {
-        console.warn('[Like] MastiBase saved the like status; live mirror update failed:', error);
+      const confirmedLiked =
+        typeof response.isLiked === 'boolean' ? response.isLiked : isLiked;
+      const confirmedCount = mastiBaseCount(response.likesCount);
+      applyServerLikeState(confirmedLiked, confirmedCount);
+      if (confirmedCount !== undefined) {
+        try {
+          await setLikeLive(item.id, confirmedLiked, confirmedCount, confirmedCount);
+        } catch (error) {
+          console.warn('[Like] MastiBase saved the like status; live mirror update failed:', error);
+        }
       }
+      void refreshOwnMastiBaseStatus(true);
     } catch (error) {
-      console.warn('[Like] Network error, maintaining local like toggle:', error);
+      console.warn('[Like] Network error, keeping last server like state:', error);
     } finally {
       delete likeInFlightRef.current[mediaId];
     }
@@ -24504,33 +23653,11 @@ useEffect(() => {
     setCommentText('');
     setShowComments(true);
     const mediaId = String(item?.id ?? '').replace(/^db-/, '');
-    if (!mediaId) return;
-
-    // Immediately load from localStorage so comments show instantaneously (no blank flash!)
-    try {
-      const raw = localStorage.getItem(`@masti_comments_${mediaId}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const cachedComments = filterOutDeletedCommentsForVideo(mediaId, parsed);
-          if (cachedComments.length > 0 || isLocalCommentsAuthoritative(mediaId)) {
-            setVideoComments((previous) => {
-              const next = { ...previous };
-              getLikeIdAliases(item.id).forEach((k) => {
-                next[k] = cachedComments;
-              });
-              return next;
-            });
-          }
-        }
-      }
-    } catch {}
-
-    if (item?.isSponsoredAd) {
+    if (!mediaId || item?.isSponsoredAd) {
       return;
     }
 
-    void getMastiBaseComments(mediaId).then(async (comments) => {
+    void getMastiBaseComments(mediaId, getLikeActorId() || undefined).then(async (comments) => {
       const cleanComments = filterOutDeletedCommentsForVideo(mediaId, comments);
       getLikeIdAliases(item.id).forEach((k) => {
         commentsLoadedFromServerRef.current[k] = true;
@@ -24543,9 +23670,6 @@ useEffect(() => {
         return next;
       });
       syncVideoCommentCountEverywhere(item.id, cleanComments.length);
-      try {
-        localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(cleanComments));
-      } catch {}
     }).catch((error) => {
       console.warn('[Comments] Could not load comments from MastiBase:', error);
     });
@@ -24638,31 +23762,33 @@ useEffect(() => {
     lastTapRef.current = now;
   };
 
-  const handleSave = async (item) => {
+  const handleSave = async (item: any) => {
     if (!item?.id || !appAuth.currentUser?.uid) return;
     const actorId = getLikeActorId();
     const aliases = getLikeIdAliases(item.id);
     const mediaId = String(item?.id ?? '').replace(/^db-/, '');
     const isSaved = resolveVideoSavedState(item, savedVideos);
     const nextSaved = !isSaved;
-    const previousCount = resolveVideoSaveCount(item, saveCountsRef.current);
-    const optimisticCount = Math.max(0, previousCount + (nextSaved ? 1 : -1));
     if (!actorId || !mediaId) {
       Alert.alert('Sign in required', 'Video save karne ke liye sign in karein.');
       return;
     }
 
-    const applyLocalSaveState = (savedVal: boolean, countVal: number) => {
+    const applyServerSaveState = (savedVal: boolean, countVal?: number) => {
       if (mediaId) {
         recentlySavedAtRef.current[mediaId] = Date.now();
-        patchCachedMastiBaseFeedSocial(mediaId, { saves: countVal });
+        if (countVal !== undefined) {
+          patchCachedMastiBaseFeedSocial(mediaId, { saves: countVal });
+        }
       }
-      setSaveCounts(prev => {
-        const next = { ...prev };
-        aliases.forEach((k) => { next[k] = countVal; });
-        saveCountsRef.current = next;
-        return next;
-      });
+      if (countVal !== undefined) {
+        setSaveCounts(prev => {
+          const next = { ...prev };
+          aliases.forEach((k) => { next[k] = countVal; });
+          saveCountsRef.current = next;
+          return next;
+        });
+      }
       setSavedVideos(prev => {
         const next = { ...prev };
         aliases.forEach((k) => { next[k] = savedVal; });
@@ -24673,11 +23799,15 @@ useEffect(() => {
         if (v.id === item.id || (mediaId && vClean === mediaId)) {
           return {
             ...v,
-            saves: countVal,
-            savesCount: countVal,
+            ...(countVal !== undefined ? { saves: countVal, savesCount: countVal } : {}),
             isSaved: savedVal,
             isBookmarked: savedVal,
-            social: { ...(v.social || {}), saves: countVal, isSaved: savedVal, isBookmarked: savedVal },
+            social: {
+              ...(v.social || {}),
+              ...(countVal !== undefined ? { saves: countVal } : {}),
+              isSaved: savedVal,
+              isBookmarked: savedVal,
+            },
           };
         }
         return v;
@@ -24688,11 +23818,15 @@ useEffect(() => {
         if (prev.id === item.id || (mediaId && pClean === mediaId)) {
           return {
             ...prev,
-            saves: countVal,
-            savesCount: countVal,
+            ...(countVal !== undefined ? { saves: countVal, savesCount: countVal } : {}),
             isSaved: savedVal,
             isBookmarked: savedVal,
-            social: { ...(prev.social || {}), saves: countVal, isSaved: savedVal, isBookmarked: savedVal },
+            social: {
+              ...(prev.social || {}),
+              ...(countVal !== undefined ? { saves: countVal } : {}),
+              isSaved: savedVal,
+              isBookmarked: savedVal,
+            },
           };
         }
         return prev;
@@ -24703,100 +23837,58 @@ useEffect(() => {
         if (prev.id === item.id || (mediaId && pClean === mediaId)) {
           return {
             ...prev,
-            saves: countVal,
-            savesCount: countVal,
+            ...(countVal !== undefined ? { saves: countVal, savesCount: countVal } : {}),
             isSaved: savedVal,
             isBookmarked: savedVal,
-            social: { ...(prev.social || {}), saves: countVal, isSaved: savedVal, isBookmarked: savedVal },
+            social: {
+              ...(prev.social || {}),
+              ...(countVal !== undefined ? { saves: countVal } : {}),
+              isSaved: savedVal,
+              isBookmarked: savedVal,
+            },
           };
         }
         return prev;
       });
-
-      const cache = getUserSocialCache(actorId);
-      cache.saved = cache.saved || {};
-      aliases.forEach((k) => { cache.saved[k] = savedVal; });
-      saveUserSocialCache(actorId, cache);
     };
-
-    applyLocalSaveState(nextSaved, optimisticCount);
 
     if (nextSaved) {
       Animated.sequence([
         Animated.spring(saveScale, { toValue: 1.35, friction: 3, useNativeDriver: true }),
         Animated.spring(saveScale, { toValue: 1, friction: 3, useNativeDriver: true }),
       ]).start();
-      if (!item?.isSponsoredAd) {
-        notifyVideoOwner(item, 'save').catch(() => {});
-      }
     }
-    if (item?.isSponsoredAd) {
-      return;
-    }
-
-    pendingDesiredSaveRef.current[mediaId] = nextSaved;
-    if (saveInFlightRef.current[mediaId]) {
+    if (item?.isSponsoredAd || saveInFlightRef.current[mediaId]) {
       return;
     }
 
     saveInFlightRef.current[mediaId] = true;
-    let lastConfirmedSaved = nextSaved;
-    let lastConfirmedCount = optimisticCount;
-
     try {
-      while (typeof pendingDesiredSaveRef.current[mediaId] === 'boolean') {
-        const targetSaved = pendingDesiredSaveRef.current[mediaId] as boolean;
-        delete pendingDesiredSaveRef.current[mediaId];
+      const saveActor = resolveCurrentSocialActorIdentity();
+      const response = normalizeMastiBaseActionResponse(await bookmarkMastiBaseVideo({
+        mediaId,
+        userId: actorId,
+        userName: saveActor.actorName || actorId,
+        userAvatar: saveActor.actorDp || '',
+        bookmark: nextSaved,
+      }));
 
-        const saveActor = resolveCurrentSocialActorIdentity();
-        let response = normalizeMastiBaseActionResponse(await bookmarkMastiBaseVideo({
-          mediaId,
-          userId: actorId,
-          userName: saveActor.actorName || actorId,
-          userAvatar: saveActor.actorDp || '',
-          bookmark: targetSaved,
-        }));
-
-        if (
-          !response.fromFallback &&
-          typeof response.isBookmarked === 'boolean' &&
-          response.isBookmarked !== targetSaved &&
-          pendingDesiredSaveRef.current[mediaId] === undefined
-        ) {
-          response = normalizeMastiBaseActionResponse(await bookmarkMastiBaseVideo({
-            mediaId,
-            userId: actorId,
-            userName: saveActor.actorName || actorId,
-            userAvatar: saveActor.actorDp || '',
-            bookmark: targetSaved,
-          }));
-        }
-
-        lastConfirmedSaved =
-          !response.fromFallback && typeof response.isBookmarked === 'boolean'
-            ? response.isBookmarked
-            : targetSaved;
-        const remoteSaveCount = !response.fromFallback ? mastiBaseCount(response.savesCount) : undefined;
-        lastConfirmedCount =
-          remoteSaveCount !== undefined
-            ? remoteSaveCount
-            : resolveVideoSaveCount(item, saveCountsRef.current);
-        if (remoteSaveCount === undefined && lastConfirmedSaved && lastConfirmedCount < 1) {
-          lastConfirmedCount = 1;
-        }
-
-        if (pendingDesiredSaveRef.current[mediaId] === undefined) {
-          applyLocalSaveState(lastConfirmedSaved, lastConfirmedCount);
-        }
+      if (response.success === false || response.fromFallback) {
+        return;
       }
 
+      const confirmedSaved =
+        typeof response.isBookmarked === 'boolean' ? response.isBookmarked : isSaved;
+      const confirmedCount = mastiBaseCount(response.savesCount);
+      applyServerSaveState(confirmedSaved, confirmedCount);
       try {
-        await toggleSaveLive(item.id, lastConfirmedSaved, lastConfirmedCount);
+        await toggleSaveLive(item.id, confirmedSaved, confirmedCount);
       } catch (error) {
         console.warn('[Save] MastiBase saved the bookmark; live mirror update failed:', error);
       }
+      void refreshOwnMastiBaseStatus(true);
     } catch (error) {
-      console.warn('[Save] Keeping bookmark locally:', error);
+      console.warn('[Save] Network error, keeping last server bookmark state:', error);
     } finally {
       delete saveInFlightRef.current[mediaId];
     }
@@ -32458,7 +31550,6 @@ setShowCamera(true);
        const handleGenerateAndCopyVideoLink = async () => {
          if (!currentVideoItem?.id) return;
          const url = getMastiVideoShareLink(currentVideoItem.id);
-         notifyVideoOwner(currentVideoItem, 'share').catch(() => {});
          const copied = await Clipboard.setStringAsync(url);
          if (copied) {
            showSuccessToast('Video link copy ho gayi!');
@@ -32716,7 +31807,6 @@ setShowCamera(true);
                       openChat(dmUser);
                       if (currentVideoItem?.id) {
                         const targetVideoSnapshot = currentVideoItem;
-                        notifyVideoOwner(targetVideoSnapshot, 'share').catch(() => {});
                         void recordMastiBaseShare(targetVideoSnapshot, 'direct').catch((error) => {
                           console.warn('[Share] Direct send sync warning:', error);
                         });
@@ -32823,7 +31913,6 @@ setShowCamera(true);
                   }
                   if (opened) {
                     void recordMastiBaseShare(currentVideoItem, 'whatsapp').catch(() => {});
-                    notifyVideoOwner(currentVideoItem, 'share').catch(() => {});
                   }
                   setShowShare(false);
                   setShareSearchQuery('');
@@ -33178,9 +32267,6 @@ setShowCamera(true);
         return next;
       });
       syncVideoCommentCountEverywhere(videoId, cleanList.length);
-      try {
-        localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(cleanList));
-      } catch {}
       return cleanList;
     };
 
@@ -33226,15 +32312,23 @@ setShowCamera(true);
       if (!mediaId || !commentId) return;
 
       const actor = resolveCurrentSocialActorIdentity();
-      const authHeaders = getMastiBaseAuthHeaders();
       const actorId = String(
-        authHeaders['x-user-id'] ||
+        getLikeActorId() ||
+          getMastiBaseAuthHeaders()['x-user-id'] ||
           actor.mastiBaseUserId ||
-          getLikeActorId() ||
           actor.actorId ||
           '',
       ).trim();
       if (!actorId) return;
+
+      if (currentVideoItem?.isSponsoredAd || commentId.startsWith('c_')) {
+        return;
+      }
+
+      const lockKey = `${mediaId}:${commentId}`;
+      if (commentLikeInFlightRef.current[lockKey]) {
+        return;
+      }
 
       const latestList = resolveVideoCommentList(videoId, videoCommentsRef.current);
       const latestItem =
@@ -33244,113 +32338,52 @@ setShowCamera(true);
       const currentIsLiked = Boolean(
         latestItem?.isLiked ?? latestItem?.likedByMe ?? latestItem?.liked,
       );
-      const currentLikes = Math.max(
-        0,
-        Math.floor(Number(latestItem?.likes ?? latestItem?.likesCount ?? 0) || 0),
-      );
-      const nextLiked = !currentIsLiked;
-      const optimisticLikes = nextLiked
-        ? currentLikes + 1
-        : Math.max(0, currentLikes - 1);
       const commentBodyText = resolveCommentText(latestItem);
       const authorTokens = extractCommentAuthorTokens(latestItem);
-      const nowTs = Date.now();
-
-      saveLocalCommentLikeState({
-        mediaId,
-        commentId,
-        liked: nextLiked,
-        likesCount: optimisticLikes,
-        viewerId: actorId,
-        commentText: commentBodyText,
-        authorKeys: authorTokens,
-        synced: false,
-        updatedAt: nowTs,
-      });
-
-      const optimisticList = latestList.map((entry: any) => {
-        const entryId = String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim();
-        if (entryId !== commentId) return entry;
-        return {
-          ...entry,
-          id: entryId || entry?.id,
-          isLiked: nextLiked,
-          likedByMe: nextLiked,
-          likes: optimisticLikes,
-          likesCount: optimisticLikes,
-          likeUpdatedAt: nowTs,
-        };
-      });
-      await persistCommentListLocalAndMirror(videoId, optimisticList);
-
-      if (currentVideoItem?.isSponsoredAd || commentId.startsWith('c_')) {
-        return;
-      }
-
-      const lockKey = `${mediaId}:${commentId}`;
-      commentLikePendingRef.current[lockKey] = nextLiked;
-      if (commentLikeInFlightRef.current[lockKey]) {
-        return;
-      }
 
       commentLikeInFlightRef.current[lockKey] = true;
       try {
-        while (typeof commentLikePendingRef.current[lockKey] === 'boolean') {
-          const targetLiked = commentLikePendingRef.current[lockKey] as boolean;
-          delete commentLikePendingRef.current[lockKey];
+        const res = await likeMastiBaseComment({
+          mediaId,
+          commentId,
+          userId: actorId,
+          userName: actor.actorName || actorId,
+          userAvatar: actor.actorDp || '',
+          like: !currentIsLiked,
+          commentText: commentBodyText,
+          authorKeys: authorTokens,
+        });
 
-          const curLatestList = resolveVideoCommentList(videoId, videoCommentsRef.current);
-          const curItem = curLatestList.find(
-            (entry: any) => String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim() === commentId,
-          );
-          const curCount = Math.max(
-            targetLiked ? 1 : 0,
-            Math.floor(Number(curItem?.likes ?? curItem?.likesCount ?? optimisticLikes) || 0),
-          );
-
-          const res = await likeMastiBaseComment({
-            mediaId,
-            commentId,
-            userId: actorId,
-            userName: actor.actorName || actorId,
-            userAvatar: actor.actorDp || '',
-            like: targetLiked,
-            likesCount: curCount,
-            commentText: commentBodyText,
-            authorKeys: authorTokens,
-          });
-
-          if (
-            !res.fromFallback &&
-            commentLikePendingRef.current[lockKey] === undefined
-          ) {
-            const confirmedLiked =
-              typeof res.isLiked === 'boolean' ? res.isLiked : targetLiked;
-            const confirmedCount =
-              typeof res.likesCount === 'number' && Number.isFinite(res.likesCount)
-                ? Math.max(confirmedLiked ? 1 : 0, Math.floor(res.likesCount))
-                : curCount;
-            const syncedTs = Date.now();
-            const afterList = resolveVideoCommentList(videoId, videoCommentsRef.current).map(
-              (entry: any) => {
-                const entryId = String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim();
-                if (entryId !== commentId) return entry;
-                return {
-                  ...entry,
-                  id: entryId || entry?.id,
-                  isLiked: confirmedLiked,
-                  likedByMe: confirmedLiked,
-                  likes: confirmedCount,
-                  likesCount: confirmedCount,
-                  likeUpdatedAt: syncedTs,
-                };
-              },
-            );
-            await persistCommentListLocalAndMirror(videoId, afterList);
-          }
+        if (!res || res.fromFallback || res.success === false) {
+          return;
         }
+
+        const confirmedLiked =
+          typeof res.isLiked === 'boolean' ? res.isLiked : currentIsLiked;
+        const confirmedCount =
+          typeof res.likesCount === 'number' && Number.isFinite(res.likesCount)
+            ? Math.max(0, Math.floor(res.likesCount))
+            : Math.max(0, Math.floor(Number(latestItem?.likes ?? latestItem?.likesCount ?? 0) || 0));
+        const syncedTs = Date.now();
+        const afterList = resolveVideoCommentList(videoId, videoCommentsRef.current).map(
+          (entry: any) => {
+            const entryId = String(entry?.id ?? entry?._id ?? entry?.commentId ?? '').trim();
+            if (entryId !== commentId) return entry;
+            return {
+              ...entry,
+              id: entryId || entry?.id,
+              isLiked: confirmedLiked,
+              likedByMe: confirmedLiked,
+              likes: confirmedCount,
+              likesCount: confirmedCount,
+              likeUpdatedAt: syncedTs,
+            };
+          },
+        );
+        await persistCommentListLocalAndMirror(videoId, afterList);
+        void refreshOwnMastiBaseStatus(true);
       } catch (err) {
-        console.warn('[Comments] Comment like sync failed, keeping local like state:', err);
+        console.warn('[Comments] Comment like sync failed, keeping last server like state:', err);
       } finally {
         delete commentLikeInFlightRef.current[lockKey];
       }
@@ -33392,6 +32425,7 @@ setShowCamera(true);
                   ? res.comments
                   : currentCommentsList.filter((c) => String(c?.id || '') !== commentId);
                 await persistCommentListLocalAndMirror(videoId, remaining);
+                void refreshOwnMastiBaseStatus(true);
               } finally {
                 setCommentActionBusyId(null);
               }
@@ -33448,6 +32482,7 @@ setShowCamera(true);
             if (Array.isArray(res?.comments) && res.comments.length > 0) {
               await persistCommentListLocalAndMirror(videoId, res.comments);
             }
+            void refreshOwnMastiBaseStatus(true);
           } finally {
             isSubmittingCommentRef.current = false;
           }
@@ -33460,7 +32495,7 @@ setShowCamera(true);
       const videoId = currentVideoItem?.id;
       const curUser = appAuth.currentUser;
       const cmtActor = resolveCurrentSocialActorIdentity();
-      const actorId = cmtActor.actorId || curUser?.email?.trim().toLowerCase() || curUser?.uid || '';
+      const actorId = getLikeActorId() || cmtActor.actorId || curUser?.email?.trim().toLowerCase() || curUser?.uid || '';
       const mediaId = String(videoId ?? '').replace(/^db-/, '');
       if (!actorId || !mediaId) {
         isSubmittingCommentRef.current = false;
@@ -33474,46 +32509,6 @@ setShowCamera(true);
         ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
         : (cmtActor.actorName || cmtActor.actorDisplayName || 'User');
 
-      const newCmt = {
-        id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
-        videoId: String(videoId),
-        userId: actorId,
-        username: resolvedName,
-        userName: resolvedName,
-        name: resolvedName,
-        displayName: resolvedName,
-        profilePic: resolvedAvatar,
-        userAvatar: resolvedAvatar,
-        avatar: resolvedAvatar,
-        profileImage: resolvedAvatar,
-        avatarUrl: resolvedAvatar,
-        comment: textToSave,
-        text: textToSave,
-        time: 'now',
-        createdAt: new Date().toISOString(),
-        likes: 0,
-        isLiked: false,
-        isVerified: isMasterAdmin || isCreatorVerified({ userId: actorId, email: curUser?.email }),
-      };
-
-      const optimisticAdded = sortCommentsWithPinnedFirst(
-        deduplicateComments([...currentCommentsList, newCmt]),
-      );
-      setVideoComments(prev => {
-        const aliases = getLikeIdAliases(videoId);
-        aliases.forEach((k) => {
-          commentsLoadedFromServerRef.current[k] = true;
-        });
-        try {
-          localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(optimisticAdded));
-        } catch {}
-        const next = { ...prev };
-        aliases.forEach((k) => {
-          next[k] = optimisticAdded;
-        });
-        return next;
-      });
-      syncVideoCommentCountEverywhere(videoId, optimisticAdded.length);
       setCommentText('');
 
       if (currentVideoItem?.isSponsoredAd) {
@@ -33530,100 +32525,33 @@ setShowCamera(true);
             userAvatar: resolvedAvatar,
             comment: textToSave,
           }));
-          if (response.success === false) {
+          if (response.success === false || response.fromFallback) {
             throw new Error(response.error || 'Could not save this comment.');
           }
-          const serverComment =
-            response?.comment && typeof response.comment === 'object'
-              ? response.comment
-              : response?.data && typeof response.data === 'object'
-                ? response.data
-                : null;
-          const serverCommentId = serverComment?.id ? String(serverComment.id).trim() : '';
-          let wasLikedWhilePosting = false;
-          let likedCountWhilePosting = 0;
-
-          let cleanListLen = 1;
-          let cleanReconciledList: any[] = [];
-          setVideoComments(prev => {
-            const aliases = getLikeIdAliases(videoId);
-            const existing = resolveVideoCommentList(videoId, prev);
-            const replaced = existing.map((cm) => {
-              if (cm.id !== newCmt.id) return cm;
-              wasLikedWhilePosting = Boolean(cm.isLiked ?? cm.likedByMe ?? cm.liked);
-              likedCountWhilePosting = Math.max(
-                wasLikedWhilePosting ? 1 : 0,
-                Math.floor(Number(cm.likes ?? cm.likesCount ?? 0) || 0),
+          const refreshedComments = await getMastiBaseComments(mediaId, actorId).catch(() => null);
+          if (Array.isArray(refreshedComments)) {
+            await persistCommentListLocalAndMirror(videoId, refreshedComments);
+          } else {
+            const serverComment =
+              response?.comment && typeof response.comment === 'object'
+                ? response.comment
+                : response?.data && typeof response.data === 'object'
+                  ? response.data
+                  : null;
+            if (serverComment?.id) {
+              const serverList = sortCommentsWithPinnedFirst(
+                deduplicateComments([...currentCommentsList, serverComment]),
               );
-              const serverLikes = Math.max(
-                0,
-                Math.floor(Number(serverComment?.likesCount ?? serverComment?.likes ?? 0) || 0),
-              );
-              const nextLikes = wasLikedWhilePosting
-                ? Math.max(likedCountWhilePosting, serverLikes, 1)
-                : serverLikes;
-              return {
-                ...newCmt,
-                ...(serverCommentId ? { id: serverCommentId } : {}),
-                ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
-                isLiked: wasLikedWhilePosting,
-                likedByMe: wasLikedWhilePosting,
-                likes: nextLikes,
-                likesCount: nextLikes,
-              };
-            });
-            const cleanList = filterOutDeletedCommentsForVideo(mediaId, replaced);
-            cleanReconciledList = cleanList;
-            cleanListLen = cleanList.length;
-            try {
-              localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(cleanList));
-            } catch {}
-            const next = { ...prev };
-            aliases.forEach((k) => {
-              next[k] = cleanList;
-            });
-            return next;
-          });
-          if (wasLikedWhilePosting && serverCommentId && serverCommentId !== newCmt.id) {
-            const syncViewerId = String(
-              getMastiBaseAuthHeaders()['x-user-id'] || cmtActor.mastiBaseUserId || actorId,
-            ).trim();
-            migrateLocalCommentLikeId({
-              mediaId,
-              oldCommentId: newCmt.id,
-              newCommentId: serverCommentId,
-              viewerId: syncViewerId,
-              commentText: textToSave,
-              authorKeys: extractCommentAuthorTokens(newCmt),
-            });
-            void likeMastiBaseComment({
-              mediaId,
-              commentId: serverCommentId,
-              userId: syncViewerId,
-              userName: resolvedName,
-              userAvatar: resolvedAvatar,
-              like: true,
-              likesCount: Math.max(1, likedCountWhilePosting),
-              commentText: textToSave,
-              authorKeys: extractCommentAuthorTokens(newCmt),
-            });
+              await persistCommentListLocalAndMirror(videoId, serverList);
+            }
           }
-          const confirmedCommentsCount =
-            typeof response?.commentsCount === 'number' && Number.isFinite(response.commentsCount)
-              ? response.commentsCount
-              : cleanListLen;
-          syncVideoCommentCountEverywhere(videoId, confirmedCommentsCount);
-          notifyVideoOwner(currentVideoItem, 'comment', { comment: textToSave }).catch(() => {});
-          const reconciledCmt =
-            cleanReconciledList.find((c: any) => c.id === (serverCommentId || newCmt.id)) || {
-              ...newCmt,
-              ...(serverCommentId ? { id: serverCommentId } : {}),
-              ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
-            };
-          await appendVideoCommentLive(videoId, reconciledCmt).catch(() => {});
+          const confirmedCommentsCount = mastiBaseCount(response?.commentsCount);
+          if (confirmedCommentsCount !== undefined) {
+            syncVideoCommentCountEverywhere(videoId, confirmedCommentsCount);
+          }
+          void refreshOwnMastiBaseStatus(true);
         } catch (error) {
-          const reverted = currentCommentsList.filter((comment) => comment.id !== newCmt.id);
-          await persistCommentListLocalAndMirror(videoId, reverted);
+          setCommentText(textToSave);
           Alert.alert('Comment failed', error instanceof Error ? error.message : 'Comment save nahi ho saka.');
         } finally {
           isSubmittingCommentRef.current = false;
@@ -39271,7 +38199,8 @@ setShowCamera(true);
                     senderAliases: actorMeta.senderAliases,
                     title: n.title,
                     message: n.message,
-                    profilePic: actorMeta.actorAvatar || '',
+                    actorAvatar: actorMeta.actorAvatar || n.actorAvatar || '',
+                    profilePic: actorMeta.actorAvatar || n.actorAvatar || '',
                     videoId: n.videoId,
                     mediaId: n.mediaId,
                     videoThumbnail: n.videoThumbnail || '',
@@ -39554,14 +38483,6 @@ setShowCamera(true);
                     setInboxActivities((prev) => prev.filter((item) => !shouldDrop(item)));
 
                     setNotifUnreadCount(getUnreadNotificationCounts(nextSynced, currentAliases).total);
-                    const accountUid =
-                      appAuth.currentUser?.uid ||
-                      appAuth.currentUser?.email ||
-                      mastiBaseUserId ||
-                      (userId && userId !== '@newuser' ? userId : 'local_user');
-                    if (accountUid) {
-                      writeCachedInboxNotificationsSync(accountUid, nextSynced, currentAliases);
-                    }
                     void dismissUserNotifications(currentAliases, targetIds, {
                       dismissedItems: itemsToDismiss,
                       remainingNotifications: nextSynced,
